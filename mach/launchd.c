@@ -311,6 +311,9 @@ svc_create(const char *label, mach_port_name_t *name_out,
 	*name_out = name;
 	*port_out = space_lookup(kernel_space, name, MACH_PORT_RIGHT_RECEIVE,
 	    &rights);
+	/* An identity only; the SEND at `name' keeps it while it is one. */
+	if (*port_out != NULL)
+		port_release(*port_out);
 	return (MACH_MSG_OK);
 }
 
@@ -383,6 +386,8 @@ svc_returned(int idx, mach_port_name_t name)
 		}
 		spin_unlock(&s9launchd_lock);
 	}
+	if (p != NULL)
+		port_release(p);	/* compared, never followed */
 	if (!keep) {
 		(void)port_deallocate(kernel_space, name);
 		return;
@@ -1267,6 +1272,8 @@ launchd_subsystem_init(void)
 	    MACH_PORT_RIGHT_RECEIVE, &dummy);
 	if (s9launchd_death_port == NULL)
 		panic("launchd: death port lookup");
+	/* The name is never given up, and keeps the port. */
+	port_release(s9launchd_death_port);
 
 	wth = thread_create(kernel_task, launchd_worker, NULL, "launchd");
 	if (wth == NULL)

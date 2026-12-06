@@ -845,4 +845,11 @@ void			 port_send_selftest(void);
  */
 void			 port_destroyed_selftest(void);
 
+/*
+ * Boot selftest: a receiver parked on a port or a set whose name is
+ * deallocated wakes to MACH_E_DEAD, the object held until it has; a set
+ * and its member die in either order, each letting the other go.
+ */
+void			 port_hold_selftest(void);
+
 #endif /* !_SYS_PORT_H_ */

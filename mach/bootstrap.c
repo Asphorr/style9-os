@@ -317,6 +317,7 @@ bootstrap_dispatch_check_in(const struct mach_msg_header *req,
     struct port_space *from)
 {
 	char			 name_buf[BOOTSTRAP_NAME_MAX];
+	struct port		*svc;
 	mach_port_name_t	 recv_name;
 	uint8_t			 rights;
 	int			 rv;
@@ -326,12 +327,20 @@ bootstrap_dispatch_check_in(const struct mach_msg_header *req,
 	if (launchd_check_in(name_buf, current_thread->th_task->t_id,
 	    &recv_name) != MACH_MSG_OK)
 		return (bootstrap_reply_not_found(req, from));
+	/*
+	 * The port, to know it again: a reply that moved the right and then
+	 * failed leaves the name free for anyone in kernel_space to reuse.
+	 */
+	svc = space_lookup(kernel_space, recv_name, MACH_PORT_RIGHT_RECEIVE,
+	    &rights);
 	rv = bootstrap_reply_port(req, from, recv_name,
 	    MACH_MSG_TYPE_MOVE_RECEIVE);
-	if (rv != MACH_MSG_OK && space_lookup(kernel_space, recv_name,
-	    MACH_PORT_RIGHT_RECEIVE, &rights) != NULL)
+	if (rv != MACH_MSG_OK && svc != NULL && space_denotes(kernel_space,
+	    recv_name, MACH_PORT_RIGHT_RECEIVE, svc))
 		(void)space_drop_one_right(kernel_space, recv_name,
 		    MACH_PORT_RIGHT_RECEIVE);
+	if (svc != NULL)
+		port_release(svc);
 	return (rv);
 }
 
@@ -367,6 +376,7 @@ bootstrap_reply_port(const struct mach_msg_header *req,
 
 	rv = space_install(kernel_space, reply_port, MACH_PORT_RIGHT_SEND,
 	    &kernel_reply_name);
+	port_release(reply_port);
 	if (rv != MACH_MSG_OK)
 		return (rv);
 
@@ -458,15 +468,15 @@ bootstrap_dispatch_register(const struct mach_msg_header *req,
 	name_buf[BOOTSTRAP_NAME_MAX - 1] = '\0';
 
 	/*
-	 * pd.name is in the sender's space.  space_lookup takes no ref --
-	 * the sending thread is inside this very send -- and the
-	 * kernel_space install takes the SEND ref the registration holds.
+	 * pd.name is in the sender's space.  The kernel_space install takes
+	 * the SEND ref the registration holds.
 	 */
 	p = space_lookup(from, pd->name, MACH_PORT_RIGHT_SEND, &dummy);
 	if (p == NULL)
 		return (bootstrap_send_status(req, from, MACH_E_RIGHT));
 
 	rv = space_install(kernel_space, p, MACH_PORT_RIGHT_SEND, &kname);
+	port_release(p);
 	if (rv != MACH_MSG_OK)
 		return (bootstrap_send_status(req, from, rv));
 

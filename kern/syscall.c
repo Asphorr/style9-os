@@ -1041,15 +1041,13 @@ sys_spawn_with_port(const char *uname, mach_port_name_t source_name)
 	if (i == PROGREG_NAME_MAX)
 		return (SYS_E_INVAL);
 
-	/*
-	 * Lookup takes no ref; take one so the port survives until the
-	 * launcher consumes it.
-	 */
+	/* A SEND ref of its own, which the launcher consumes. */
 	src = space_lookup(current_thread->th_task->t_port_space,
 	    source_name, MACH_PORT_RIGHT_SEND, &dummy);
 	if (src == NULL)
 		return (SYS_E_INVAL);
 	port_ref(src, MACH_PORT_RIGHT_SEND);
+	port_release(src);
 
 	/*
 	 * The ref is consumed: moved into the child on success, dropped on
@@ -1109,6 +1107,8 @@ sys_task_set_exc_ports(uint32_t arg, mach_port_name_t notify_port_name)
 	}
 
 	rv = task_set_exception_ports(t, types_mask, new_port);
+	if (new_port != NULL)
+		port_release(new_port);
 	if (rv != MACH_MSG_OK)
 		return ((long)rv);
 
@@ -1222,6 +1222,7 @@ sys_task_kill(mach_port_name_t target_port_name)
 {
 	struct port	*p;
 	uint64_t	 target_id;
+	uint8_t		 special;
 	uint8_t		 dummy;
 
 	p = space_lookup(current_thread->th_task->t_port_space,
@@ -1229,16 +1230,17 @@ sys_task_kill(mach_port_name_t target_port_name)
 	if (p == NULL)
 		return ((long)MACH_E_RIGHT);
 
-	if (p->p_special != PORT_SPECIAL_TASK_SELF)
-		return ((long)MACH_E_INVAL);
-
 	/*
 	 * The port stores the task's id, not a struct task *, which would
 	 * dangle once the task is reaped while a SEND right keeps the port
 	 * alive.  task_request_terminate re-validates the id under
 	 * tasks_lock and does nothing if the task is gone.
 	 */
+	special   = p->p_special;
 	target_id = (uint64_t)(uintptr_t)p->p_special_arg;
+	port_release(p);
+	if (special != PORT_SPECIAL_TASK_SELF)
+		return ((long)MACH_E_INVAL);
 	if (target_id == 0 || target_id == kernel_task->t_id)
 		return ((long)MACH_E_INVAL);
 
@@ -1447,6 +1449,7 @@ sys_thread_set_exc_ports(uint32_t types_mask, mach_port_name_t notify_port_name)
 	struct task	*t;
 	struct port	*new_port;
 	uint8_t		 dummy;
+	int		 rv;
 
 	t = current_thread->th_task;
 
@@ -1461,6 +1464,8 @@ sys_thread_set_exc_ports(uint32_t types_mask, mach_port_name_t notify_port_name)
 			return ((long)MACH_E_RIGHT);
 	}
 
-	return ((long)thread_set_exception_ports(current_thread, types_mask,
-	    new_port));
+	rv = thread_set_exception_ports(current_thread, types_mask, new_port);
+	if (new_port != NULL)
+		port_release(new_port);
+	return ((long)rv);
 }

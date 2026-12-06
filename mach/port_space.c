@@ -24,6 +24,10 @@
  * uses are exported through port_internal.h.
  */
 
+static int	request_notification_held(struct port *source,
+		    struct port *notify_port, uint32_t notify_type,
+		    uint32_t notify_msgid);
+
 /* ---- space lifecycle ------------------------------------------------ */
 
 struct port_space *
@@ -174,9 +178,13 @@ space_install(struct port_space *ps, struct port *p, uint8_t rights,
 	ps->ps_table[n].pe_port   = p;
 	ps->ps_table[n].pe_set    = NULL;
 	ps->ps_table[n].pe_rights = rights;
+	/*
+	 * Before the lock drops, so the entry never names the port without
+	 * the ref: a deallocate or a lookup's hold could otherwise meet it.
+	 */
+	port_ref(p, rights);
 	spin_unlock(&ps->ps_lock);
 
-	port_ref(p, rights);
 	*name_out = n;
 	return (MACH_MSG_OK);
 }
@@ -200,9 +208,10 @@ space_install_set(struct port_space *ps, struct port_set *set,
 	ps->ps_table[n].pe_port   = NULL;
 	ps->ps_table[n].pe_set    = set;
 	ps->ps_table[n].pe_rights = MACH_PORT_RIGHT_PORT_SET;
+	/* Before the lock drops: a lookup's hold must not find it at 0. */
+	port_set_ref(set);
 	spin_unlock(&ps->ps_lock);
 
-	port_set_ref(set);
 	*name_out = n;
 	return (MACH_MSG_OK);
 }
@@ -232,11 +241,29 @@ space_lookup(struct port_space *ps, mach_port_name_t name,
 		spin_unlock(&ps->ps_lock);
 		return (NULL);
 	}
+	/* Before ps_lock drops: the entry's ref keeps `p' until then. */
+	port_hold(p);
 	spin_unlock(&ps->ps_lock);
 
 	if (rights_out != NULL)
 		*rights_out = r;
 	return (p);
+}
+
+bool
+space_denotes(struct port_space *ps, mach_port_name_t name,
+    uint8_t need_right, const struct port *p)
+{
+	bool	yes;
+
+	if (name == MACH_PORT_NULL || name == MACH_PORT_DEAD)
+		return (false);
+
+	spin_lock(&ps->ps_lock);
+	yes = name < ps->ps_capacity && ps->ps_table[name].pe_port == p &&
+	    (ps->ps_table[name].pe_rights & need_right) == need_right;
+	spin_unlock(&ps->ps_lock);
+	return (yes);
 }
 
 struct port_set *
@@ -253,6 +280,8 @@ space_lookup_set(struct port_space *ps, mach_port_name_t name)
 		return (NULL);
 	}
 	set = ps->ps_table[name].pe_set;
+	if (set != NULL)
+		port_set_hold(set);
 	spin_unlock(&ps->ps_lock);
 	return (set);
 }
@@ -572,30 +601,45 @@ port_set_insert(struct port_space *ps, mach_port_name_t set_name,
 	struct port_set	*set;
 	struct port	*p;
 	uint8_t		 dummy;
+	int		 rv;
 
 	set = space_lookup_set(ps, set_name);
 	if (set == NULL)
 		return (MACH_E_NAME);
 
 	p = space_lookup(ps, port_name, MACH_PORT_RIGHT_RECEIVE, &dummy);
-	if (p == NULL)
+	if (p == NULL) {
+		port_set_release(set);
 		return (MACH_E_RIGHT);
-
-	spin_lock(&p->p_lock);
-	if (p->p_set != NULL) {
-		spin_unlock(&p->p_lock);
-		return (MACH_E_INVAL);	/* port already in a set */
 	}
-	p->p_set = set;
-	spin_unlock(&p->p_lock);
 
+	/*
+	 * Both locks, set first as in the set receive, so neither can die
+	 * between the checks and the link: a member of a dead set, or a
+	 * dead member, would never be let go.
+	 */
+	rv = MACH_MSG_OK;
 	spin_lock(&set->ps_lock);
-	p->p_set_link = set->ps_members_head;
-	set->ps_members_head = p;
-	set->ps_member_count++;
+	spin_lock(&p->p_lock);
+	if (set->ps_dead)
+		rv = MACH_E_NAME;
+	else if (!p->p_has_receive)
+		rv = MACH_E_RIGHT;
+	else if (p->p_set != NULL)
+		rv = MACH_E_INVAL;	/* port already in a set */
+	else {
+		p->p_set = set;
+		p->p_set_link = set->ps_members_head;
+		set->ps_members_head = p;
+		set->ps_member_count++;
+		set->ps_holds++;	/* the membership's */
+	}
+	spin_unlock(&p->p_lock);
 	spin_unlock(&set->ps_lock);
 
-	return (MACH_MSG_OK);
+	port_release(p);
+	port_set_release(set);
+	return (rv);
 }
 
 int
@@ -610,15 +654,13 @@ port_space_inject_send(struct port_space *src, mach_port_name_t src_name,
 	if (src == NULL || dst == NULL || dst_name_out == NULL)
 		return (MACH_E_INVAL);
 
-	/*
-	 * space_lookup takes no ref: the caller must keep `src_name` valid
-	 * for the call.  space_install takes the new entry's SEND ref.
-	 */
+	/* space_install takes the new entry's SEND ref. */
 	p = space_lookup(src, src_name, MACH_PORT_RIGHT_SEND, &rights);
 	if (p == NULL)
 		return (MACH_E_RIGHT);
 
 	rv = space_install(dst, p, MACH_PORT_RIGHT_SEND, &n);
+	port_release(p);
 	if (rv != MACH_MSG_OK)
 		return (rv);
 
@@ -646,9 +688,11 @@ port_set_extract(struct port_space *ps, mach_port_name_t port_name)
 	if (p == NULL)
 		return (MACH_PORT_NULL);
 
+	/* Only compared below, never followed. */
 	spin_lock(&p->p_lock);
 	set = p->p_set;
 	spin_unlock(&p->p_lock);
+	port_release(p);
 	if (set == NULL)
 		return (MACH_PORT_NULL);
 
@@ -675,15 +719,19 @@ port_set_remove(struct port_space *ps, mach_port_name_t set_name,
 	struct port_set	*set;
 	struct port	*p, *cur, *prev;
 	uint8_t		 dummy;
+	bool		 mine;
 
 	set = space_lookup_set(ps, set_name);
 	if (set == NULL)
 		return (MACH_E_NAME);
 
 	p = space_lookup(ps, port_name, MACH_PORT_RIGHT_RECEIVE, &dummy);
-	if (p == NULL)
+	if (p == NULL) {
+		port_set_release(set);
 		return (MACH_E_RIGHT);
+	}
 
+	/* The link is the list's; unlinked only if it is still on it. */
 	spin_lock(&set->ps_lock);
 	prev = NULL;
 	for (cur = set->ps_members_head; cur != NULL; cur = cur->p_set_link) {
@@ -693,21 +741,28 @@ port_set_remove(struct port_space *ps, mach_port_name_t set_name,
 			else
 				prev->p_set_link = cur->p_set_link;
 			set->ps_member_count--;
+			p->p_set_link = NULL;
 			break;
 		}
 		prev = cur;
 	}
 	spin_unlock(&set->ps_lock);
 
-	if (cur == NULL)
-		return (MACH_E_INVAL);
-
+	/*
+	 * Whoever clears p_set drops the membership's hold: here, or the
+	 * port's death or the set's, if either got there first.
+	 */
 	spin_lock(&p->p_lock);
-	p->p_set      = NULL;
-	p->p_set_link = NULL;
+	mine = p->p_set == set;
+	if (mine)
+		p->p_set = NULL;
 	spin_unlock(&p->p_lock);
+	if (mine)
+		port_set_release(set);
 
-	return (MACH_MSG_OK);
+	port_release(p);
+	port_set_release(set);
+	return (mine ? MACH_MSG_OK : MACH_E_INVAL);
 }
 
 int
@@ -717,9 +772,9 @@ port_request_notification(struct port_space *space, mach_port_name_t name,
 {
 	struct port	*source;
 	struct port	*notify_port;
-	struct port	*prev_target = NULL;
 	uint8_t		 required;
 	uint8_t		 dummy;
+	int		 rv;
 
 	if (space == NULL || prev_out == NULL)
 		return (MACH_E_INVAL);
@@ -742,15 +797,35 @@ port_request_notification(struct port_space *space, mach_port_name_t name,
 		return (MACH_E_INVAL);
 	}
 
-	/* No ref taken: the caller's entries keep both ports alive. */
 	source = space_lookup(space, name, required, &dummy);
 	if (source == NULL)
 		return (MACH_E_RIGHT);
 
 	notify_port = space_lookup(space, notify_port_name,
 	    MACH_PORT_RIGHT_SEND, &dummy);
-	if (notify_port == NULL)
+	if (notify_port == NULL) {
+		port_release(source);
 		return (MACH_E_RIGHT);
+	}
+
+	rv = request_notification_held(source, notify_port, notify_type,
+	    notify_msgid);
+	port_release(notify_port);
+	port_release(source);
+	*prev_out = MACH_PORT_NULL;
+	return (rv);
+}
+
+/*
+ * port_request_notification with both ports looked up and held.  The
+ * replaced registration is not mapped back to a name; tracking it is the
+ * caller's job.
+ */
+static int
+request_notification_held(struct port *source, struct port *notify_port,
+    uint32_t notify_type, uint32_t notify_msgid)
+{
+	struct port	*prev_target;
 
 	/*
 	 * A port cannot watch itself: for NO_SENDERS the kernel's SEND ref
@@ -782,7 +857,6 @@ port_request_notification(struct port_space *space, mach_port_name_t name,
 			port_deref(notify_port, MACH_PORT_RIGHT_SEND);
 			kfree(node);
 		}
-		*prev_out = MACH_PORT_NULL;
 		return (rv);
 	}
 
@@ -794,7 +868,17 @@ port_request_notification(struct port_space *space, mach_port_name_t name,
 	 */
 	port_ref(notify_port, MACH_PORT_RIGHT_SEND);
 
+	/*
+	 * The receive right may have gone since the lookup, and with it the
+	 * slots port_deref clears: a registration set now would never be
+	 * released.
+	 */
 	spin_lock(&source->p_lock);
+	if (!source->p_has_receive) {
+		spin_unlock(&source->p_lock);
+		port_deref(notify_port, MACH_PORT_RIGHT_SEND);
+		return (MACH_E_RIGHT);
+	}
 	if (notify_type == MACH_NOTIFY_NO_SENDERS) {
 		prev_target                    = source->p_notify_no_senders;
 		source->p_notify_no_senders    = notify_port;
@@ -808,12 +892,6 @@ port_request_notification(struct port_space *space, mach_port_name_t name,
 
 	if (prev_target != NULL)
 		port_deref(prev_target, MACH_PORT_RIGHT_SEND);
-
-	/*
-	 * prev_target is not mapped back to a name; tracking the previous
-	 * registration is the caller's job.
-	 */
-	*prev_out = MACH_PORT_NULL;
 	return (MACH_MSG_OK);
 }
 
@@ -843,6 +921,7 @@ port_queue_len(struct port_space *ps, mach_port_name_t name)
 	spin_lock(&p->p_lock);
 	v = p->p_qlen;
 	spin_unlock(&p->p_lock);
+	port_release(p);
 	return (v);
 }
 

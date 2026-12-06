@@ -126,6 +126,7 @@ port_free(struct port *p)
 	KASSERT(p->p_qresv == 0, "port_free: a sender still holds a slot");
 	KASSERT(p->p_notify_port_destroyed == NULL,
 	    "port_free: PORT_DESTROYED still armed");
+	KASSERT(p->p_set == NULL, "port_free: still in a port set");
 
 	/*
 	 * Drain undelivered messages; their descriptors hold port refs and
@@ -205,7 +206,11 @@ port_release(struct port *p)
 		port_free(p);
 }
 
-/* Take `p` off the member list of `set`, which p_set no longer names. */
+/*
+ * Take `p` off the member list of `set`, whose p_set the caller has just
+ * cleared, and drop the membership's hold.  A set that died meanwhile has
+ * detached its list already, and the link is then its business.
+ */
 static void
 port_leave_set(struct port *p, struct port_set *set)
 {
@@ -220,12 +225,13 @@ port_leave_set(struct port *p, struct port_set *set)
 			else
 				prev->p_set_link = cur->p_set_link;
 			set->ps_member_count--;
+			p->p_set_link = NULL;
 			break;
 		}
 		prev = cur;
 	}
 	spin_unlock(&set->ps_lock);
-	p->p_set_link = NULL;
+	port_set_release(set);
 }
 
 /*
@@ -483,6 +489,7 @@ port_set_create(void)
 	ps->ps_id = next_port_id++;
 	spin_unlock(&port_global_lock);
 	ps->ps_refs         = 0;
+	ps->ps_holds        = 0;
 	ps->ps_dead         = false;
 	ps->ps_member_count = 0;
 	ps->ps_members_head = NULL;
@@ -496,9 +503,34 @@ port_set_free(struct port_set *ps)
 {
 
 	KASSERT(ps->ps_refs == 0, "port_set_free: refs != 0");
+	KASSERT(ps->ps_holds == 0, "port_set_free: still held");
 	KASSERT(ps->ps_member_count == 0,
 	    "port_set_free: members still attached");
 	kfree(ps);
+}
+
+void
+port_set_hold(struct port_set *ps)
+{
+
+	spin_lock(&ps->ps_lock);
+	ps->ps_holds++;
+	spin_unlock(&ps->ps_lock);
+}
+
+/* The last hold of a set with no names left frees it. */
+void
+port_set_release(struct port_set *ps)
+{
+	bool	gone;
+
+	spin_lock(&ps->ps_lock);
+	KASSERT(ps->ps_holds > 0, "port_set_release: holds underflow");
+	ps->ps_holds--;
+	gone = ps->ps_refs == 0 && ps->ps_holds == 0;
+	spin_unlock(&ps->ps_lock);
+	if (gone)
+		port_set_free(ps);
 }
 
 void
@@ -510,11 +542,19 @@ port_set_ref(struct port_set *ps)
 	spin_unlock(&ps->ps_lock);
 }
 
+/*
+ * Drop a name's ref.  The last one kills the set: its members are let go
+ * and its receivers woken (MACH_E_DEAD).  The memory goes with the last
+ * hold, which may be this call's or come later.
+ */
 void
 port_set_deref(struct port_set *ps)
 {
 	bool		 last;
+	bool		 gone;
+	bool		 mine;
 	struct port	*detach_head = NULL;
+	struct port	*p, *next;
 	struct thread	*wake_head = NULL;
 	struct thread	*hw;
 
@@ -527,34 +567,48 @@ port_set_deref(struct port_set *ps)
 		detach_head = ps->ps_members_head;
 		ps->ps_members_head = NULL;
 		ps->ps_member_count = 0;
+		/*
+		 * Each member held until it is let go below, or its own
+		 * death, racing with this one, could free it under the walk.
+		 */
+		for (p = detach_head; p != NULL; p = p->p_set_link)
+			port_hold(p);
 		wake_head = ps->ps_waiters_head;
 		ps->ps_waiters_head = ps->ps_waiters_tail = NULL;
 		/* Held under ps_lock for the reap window, as in port_deref. */
 		for (hw = wake_head; hw != NULL; hw = hw->th_wait_link)
 			thread_hold(hw);
 	}
+	gone = last && ps->ps_holds == 0;
 	spin_unlock(&ps->ps_lock);
 
-	/* Drop the set pointer on every member port. */
-	while (detach_head != NULL) {
-		struct port *p = detach_head;
-		spin_lock(&p->p_lock);
-		struct port *next = p->p_set_link;
-		p->p_set = NULL;
+	/*
+	 * The detached links are this walk's alone.  A member whose p_set
+	 * still names the set is let go here, with its hold; one whose
+	 * death cleared p_set first drops the hold in port_leave_set.
+	 */
+	for (p = detach_head; p != NULL; p = next) {
+		next = p->p_set_link;
 		p->p_set_link = NULL;
+		spin_lock(&p->p_lock);
+		mine = p->p_set == ps;
+		if (mine)
+			p->p_set = NULL;
 		spin_unlock(&p->p_lock);
-		detach_head = next;
+		if (mine)
+			port_set_release(ps);
+		port_release(p);
 	}
 
 	while (wake_head != NULL) {
-		struct thread *next = wake_head->th_wait_link;
+		struct thread *wnext = wake_head->th_wait_link;
 		wake_head->th_wait_link = NULL;
 		thread_wake(wake_head);
 		thread_unhold(wake_head);
-		wake_head = next;
+		wake_head = wnext;
 	}
 
-	if (last)
+	if (gone)
 		port_set_free(ps);
 }
 

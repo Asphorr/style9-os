@@ -42,6 +42,15 @@
 /* ---- message-queue helpers ----------------------------------------- */
 
 static void	pd_ool_drop(struct port_pending_desc *pd);
+static int	send_xlate_held(struct port_space *from, mach_port_name_t name,
+		    uint8_t disposition, struct port *p,
+		    struct port_pending_desc *pd);
+static int	recv_port(struct port_space *to, mach_port_name_t recv_name,
+		    struct port *p, struct mach_msg_header *buf,
+		    size_t buf_size, uint64_t timeout_ms, uint64_t deadline);
+static int	recv_set(struct port_space *to, struct port_set *set,
+		    struct mach_msg_header *buf, size_t buf_size,
+		    uint64_t timeout_ms, uint64_t deadline);
 
 static int
 msg_validate(const struct mach_msg_header *h)
@@ -658,6 +667,8 @@ send_xlate_desc(struct port_space *from, mach_port_name_t name,
 {
 	struct port	*p;
 	uint8_t		 rights;
+	uint8_t		 need;
+	int		 rv;
 
 	pd->pd_type       = MACH_MSG_PORT_DESCRIPTOR;
 	pd->pd_ool_pages  = NULL;
@@ -666,10 +677,36 @@ send_xlate_desc(struct port_space *from, mach_port_name_t name,
 
 	switch (disposition) {
 	case MACH_MSG_TYPE_MOVE_RECEIVE:
-		p = space_lookup(from, name, MACH_PORT_RIGHT_RECEIVE,
-		    &rights);
-		if (p == NULL)
-			return (MACH_E_RIGHT);
+	case MACH_MSG_TYPE_MAKE_SEND:
+	case MACH_MSG_TYPE_MAKE_SEND_ONCE:
+		need = MACH_PORT_RIGHT_RECEIVE;
+		break;
+	case MACH_MSG_TYPE_COPY_SEND:
+	case MACH_MSG_TYPE_MOVE_SEND:
+		need = MACH_PORT_RIGHT_SEND;
+		break;
+	case MACH_MSG_TYPE_MOVE_SEND_ONCE:
+		need = MACH_PORT_RIGHT_SEND_ONCE;
+		break;
+	default:
+		return (MACH_E_INVAL);
+	}
+	p = space_lookup(from, name, need, &rights);
+	if (p == NULL)
+		return (MACH_E_RIGHT);
+	rv = send_xlate_held(from, name, disposition, p, pd);
+	port_release(p);
+	return (rv);
+}
+
+/* send_xlate_desc with the port looked up and held. */
+static int
+send_xlate_held(struct port_space *from, mach_port_name_t name,
+    uint8_t disposition, struct port *p, struct port_pending_desc *pd)
+{
+
+	switch (disposition) {
+	case MACH_MSG_TYPE_MOVE_RECEIVE:
 		/*
 		 * Refuse while the port is in a set or has receivers
 		 * parked on it: moving the right would silently detach the
@@ -689,30 +726,13 @@ send_xlate_desc(struct port_space *from, mach_port_name_t name,
 		return (MACH_MSG_OK);
 
 	case MACH_MSG_TYPE_MAKE_SEND:
-		p = space_lookup(from, name, MACH_PORT_RIGHT_RECEIVE,
-		    &rights);
-		if (p == NULL)
-			return (MACH_E_RIGHT);
-		port_ref(p, MACH_PORT_RIGHT_SEND);
-		pd->pd_port = p;
-		pd->pd_disposition = MACH_PORT_RIGHT_SEND;
-		return (MACH_MSG_OK);
-
 	case MACH_MSG_TYPE_COPY_SEND:
-		p = space_lookup(from, name, MACH_PORT_RIGHT_SEND,
-		    &rights);
-		if (p == NULL)
-			return (MACH_E_RIGHT);
 		port_ref(p, MACH_PORT_RIGHT_SEND);
 		pd->pd_port = p;
 		pd->pd_disposition = MACH_PORT_RIGHT_SEND;
 		return (MACH_MSG_OK);
 
 	case MACH_MSG_TYPE_MOVE_SEND:
-		p = space_lookup(from, name, MACH_PORT_RIGHT_SEND,
-		    &rights);
-		if (p == NULL)
-			return (MACH_E_RIGHT);
 		port_ref(p, MACH_PORT_RIGHT_SEND);
 		if (space_drop_one_right(from, name,
 		    MACH_PORT_RIGHT_SEND) != MACH_MSG_OK) {
@@ -724,20 +744,12 @@ send_xlate_desc(struct port_space *from, mach_port_name_t name,
 		return (MACH_MSG_OK);
 
 	case MACH_MSG_TYPE_MAKE_SEND_ONCE:
-		p = space_lookup(from, name, MACH_PORT_RIGHT_RECEIVE,
-		    &rights);
-		if (p == NULL)
-			return (MACH_E_RIGHT);
 		port_ref(p, MACH_PORT_RIGHT_SEND_ONCE);
 		pd->pd_port = p;
 		pd->pd_disposition = MACH_PORT_RIGHT_SEND_ONCE;
 		return (MACH_MSG_OK);
 
-	case MACH_MSG_TYPE_MOVE_SEND_ONCE:
-		p = space_lookup(from, name, MACH_PORT_RIGHT_SEND_ONCE,
-		    &rights);
-		if (p == NULL)
-			return (MACH_E_RIGHT);
+	default:	/* MACH_MSG_TYPE_MOVE_SEND_ONCE */
 		port_ref(p, MACH_PORT_RIGHT_SEND_ONCE);
 		if (space_drop_one_right(from, name,
 		    MACH_PORT_RIGHT_SEND_ONCE) != MACH_MSG_OK) {
@@ -747,9 +759,6 @@ send_xlate_desc(struct port_space *from, mach_port_name_t name,
 		pd->pd_port = p;
 		pd->pd_disposition = MACH_PORT_RIGHT_SEND_ONCE;
 		return (MACH_MSG_OK);
-
-	default:
-		return (MACH_E_INVAL);
 	}
 }
 
@@ -1241,6 +1250,7 @@ mach_msg_send_timed(struct port_space *from,
 				    msg->msgh_remote, remote_right);
 			}
 			kfree(m);
+			port_release(dest);
 			return (MACH_MSG_OK);
 		}
 		spin_unlock(&dest->p_lock);
@@ -1304,15 +1314,18 @@ mach_msg_send_timed(struct port_space *from,
 		/* Now that the dispatcher has read them, deallocate-on-send. */
 		apply_ool_deallocate(msg, from);
 		kfree(m);
+		port_release(dest);
 		return (special_rv);
 	}
 
 	/*
 	 * A ref on dest of the sender's right's kind, held across the
 	 * enqueue whether the right is moved or copied; by MAKE_*, a hold.
+	 * It takes over from the lookup's.
 	 */
 	dest_kind = need_right == MACH_PORT_RIGHT_RECEIVE ? 0 : remote_right;
 	dest_ref(dest, dest_kind);
+	port_release(dest);
 
 	/*
 	 * A slot, before any right moves.  A send-once message and a kernel
@@ -1719,14 +1732,17 @@ mach_msg_recv(struct port_space *to, mach_port_name_t recv_name,
 		return (MACH_E_RIGHT);
 
 	m = msg_dequeue(p, &send_waiter);
-	if (m == NULL)
+	if (m == NULL) {
+		port_release(p);
 		return (MACH_E_NOMSG);
+	}
 
 	rv = deliver_msg(to, p, m, buf, buf_size);
 	if (send_waiter != NULL) {
 		thread_wake(send_waiter);
 		thread_unhold(send_waiter);
 	}
+	port_release(p);
 	return (rv);
 }
 
@@ -1745,11 +1761,9 @@ mach_msg_recv_timed(struct port_space *to, mach_port_name_t recv_name,
 {
 	struct port	*p;
 	struct port_set	*set;
-	struct port_msg	*m;
-	struct thread	*self;
 	uint64_t	 deadline;
 	uint8_t		 dummy;
-	bool		 moved;
+	int		 rv;
 
 	if (buf == NULL || buf_size < sizeof(struct mach_msg_header))
 		return (MACH_E_INVAL);
@@ -1765,26 +1779,124 @@ mach_msg_recv_timed(struct port_space *to, mach_port_name_t recv_name,
 
 	/*
 	 * The name is a port (RECEIVE right) or a port set; a set serves
-	 * whichever member has a message first.
+	 * whichever member has a message first.  Either is held for the
+	 * whole receive, the park included: a deallocate of the name by
+	 * another thread then wakes this one instead of freeing under it.
 	 */
 	set = space_lookup_set(to, recv_name);
-	if (set == NULL) {
-		p = space_lookup(to, recv_name,
-		    MACH_PORT_RIGHT_RECEIVE, &dummy);
-		if (p == NULL)
-			return (MACH_E_RIGHT);
+	if (set != NULL) {
+		rv = recv_set(to, set, buf, buf_size, timeout_ms, deadline);
+		port_set_release(set);
+		return (rv);
+	}
+	p = space_lookup(to, recv_name, MACH_PORT_RIGHT_RECEIVE, &dummy);
+	if (p == NULL)
+		return (MACH_E_RIGHT);
+	rv = recv_port(to, recv_name, p, buf, buf_size, timeout_ms, deadline);
+	port_release(p);
+	return (rv);
+}
 
-		for (;;) {
-			struct thread *send_waiter;
-			int rv;
+/* mach_msg_recv_timed on a port, looked up and held. */
+static int
+recv_port(struct port_space *to, mach_port_name_t recv_name, struct port *p,
+    struct mach_msg_header *buf, size_t buf_size, uint64_t timeout_ms,
+    uint64_t deadline)
+{
+	struct port_msg	*m;
+	struct thread	*self;
+	struct thread	*send_waiter;
+	bool		 moved;
+	int		 rv;
 
-			spin_lock(&p->p_lock);
+	for (;;) {
+		spin_lock(&p->p_lock);
 
-			if (p->p_dead) {
-				spin_unlock(&p->p_lock);
-				return (MACH_E_DEAD);
+		if (p->p_dead) {
+			spin_unlock(&p->p_lock);
+			return (MACH_E_DEAD);
+		}
+
+		if (p->p_qhead != NULL) {
+			m = p->p_qhead;
+			p->p_qhead = m->m_next;
+			if (p->p_qhead == NULL)
+				p->p_qtail = NULL;
+			p->p_qlen--;
+			send_waiter = port_extract_send_waiter_locked(p);
+			spin_unlock(&p->p_lock);
+			rv = deliver_msg(to, p, m, buf, buf_size);
+			if (send_waiter != NULL) {
+				thread_wake(send_waiter);
+				thread_unhold(send_waiter);
 			}
+			return (rv);
+		}
 
+		if (timeout_ms == MACH_TIMEOUT_NONE) {
+			spin_unlock(&p->p_lock);
+			return (MACH_E_NOMSG);
+		}
+
+		self = current_thread;
+		KASSERT(self->th_wait_link == NULL &&
+		    p->p_waiters_tail != self,
+		    "recv: already on this port's waiter list");
+		self->th_wait_link = NULL;
+		self->th_timed_out = 0;
+		if (p->p_waiters_tail == NULL) {
+			p->p_waiters_head = self;
+			p->p_waiters_tail = self;
+		} else {
+			p->p_waiters_tail->th_wait_link = self;
+			p->p_waiters_tail = self;
+		}
+		thread_wait_note(self, &p->p_waiters_head,
+		    &p->p_waiters_tail, &p->p_lock);
+
+		if (timeout_ms != MACH_TIMEOUT_FOREVER) {
+			self->th_wake_deadline_ms = deadline;
+			sched_add_timed_waiter(self);
+		}
+
+		thread_block_release(THREAD_BLOCK_PORT, p, &p->p_lock);
+
+		/*
+		 * Off both lists, whatever ended the park.  A sender that
+		 * woke us has already unlinked us; a deadline has not, nor
+		 * has a park that declined to park because th_wake_pending
+		 * was set.  Left linked, the next trip round links this
+		 * thread again through the tail, making a one-element cycle
+		 * that swallows every later wake on the port.  Detaching
+		 * unconditionally covers every way out of a park, for a walk
+		 * of a list that is nearly always empty.
+		 */
+		sched_remove_timed_waiter(self);
+
+		moved = !space_denotes(to, recv_name, MACH_PORT_RIGHT_RECEIVE,
+		    p);
+
+		spin_lock(&p->p_lock);
+		port_unbind_waiter_locked(p, self);
+		thread_wait_forget(self);
+
+		/*
+		 * The wake may say the right has gone elsewhere: one
+		 * destroyed with PORT_DESTROYED armed moves on with the port
+		 * alive, and the queue is its new holder's.
+		 */
+		if (moved && !p->p_dead) {
+			spin_unlock(&p->p_lock);
+			self->th_timed_out = 0;
+			return (MACH_E_RIGHT);
+		}
+
+		if (self->th_timed_out) {
+			self->th_timed_out = 0;
+			/*
+			 * The deadline woke us; look at the queue once more
+			 * in case a message landed meanwhile.
+			 */
 			if (p->p_qhead != NULL) {
 				m = p->p_qhead;
 				p->p_qhead = m->m_next;
@@ -1801,99 +1913,26 @@ mach_msg_recv_timed(struct port_space *to, mach_port_name_t recv_name,
 				}
 				return (rv);
 			}
-
-			if (timeout_ms == MACH_TIMEOUT_NONE) {
-				spin_unlock(&p->p_lock);
-				return (MACH_E_NOMSG);
-			}
-
-			self = current_thread;
-			KASSERT(self->th_wait_link == NULL &&
-			    p->p_waiters_tail != self,
-			    "recv: already on this port's waiter list");
-			self->th_wait_link = NULL;
-			self->th_timed_out = 0;
-			if (p->p_waiters_tail == NULL) {
-				p->p_waiters_head = self;
-				p->p_waiters_tail = self;
-			} else {
-				p->p_waiters_tail->th_wait_link = self;
-				p->p_waiters_tail = self;
-			}
-			thread_wait_note(self, &p->p_waiters_head,
-			    &p->p_waiters_tail, &p->p_lock);
-
-			if (timeout_ms != MACH_TIMEOUT_FOREVER) {
-				self->th_wake_deadline_ms = deadline;
-				sched_add_timed_waiter(self);
-			}
-
-			thread_block_release(THREAD_BLOCK_PORT, p,
-			    &p->p_lock);
-
-			/*
-			 * Off both lists, whatever ended the park.  A sender
-			 * that woke us has already unlinked us; a deadline has
-			 * not, nor has a park that declined to park because
-			 * th_wake_pending was set.  Left linked, the next trip
-			 * round links this thread again through the tail,
-			 * making a one-element cycle that swallows every
-			 * later wake on the port.  Detaching unconditionally
-			 * covers every way out of a park, for a walk of a list
-			 * that is nearly always empty.
-			 */
-			sched_remove_timed_waiter(self);
-
-			moved = space_lookup(to, recv_name,
-			    MACH_PORT_RIGHT_RECEIVE, &dummy) != p;
-
-			spin_lock(&p->p_lock);
-			port_unbind_waiter_locked(p, self);
-			thread_wait_forget(self);
-
-			/*
-			 * The wake may say the right has gone elsewhere: one
-			 * destroyed with PORT_DESTROYED armed moves on with the
-			 * port alive, and the queue is its new holder's.
-			 */
-			if (moved && !p->p_dead) {
-				spin_unlock(&p->p_lock);
-				self->th_timed_out = 0;
-				return (MACH_E_RIGHT);
-			}
-
-			if (self->th_timed_out) {
-				self->th_timed_out = 0;
-				/*
-				 * The deadline woke us; look at the queue once
-				 * more in case a message landed meanwhile.
-				 */
-				if (p->p_qhead != NULL) {
-					m = p->p_qhead;
-					p->p_qhead = m->m_next;
-					if (p->p_qhead == NULL)
-						p->p_qtail = NULL;
-					p->p_qlen--;
-					send_waiter =
-					    port_extract_send_waiter_locked(p);
-					spin_unlock(&p->p_lock);
-					rv = deliver_msg(to, p, m, buf,
-					    buf_size);
-					if (send_waiter != NULL) {
-						thread_wake(send_waiter);
-						thread_unhold(send_waiter);
-					}
-					return (rv);
-				}
-				spin_unlock(&p->p_lock);
-				return (MACH_E_TIMEOUT);
-			}
 			spin_unlock(&p->p_lock);
-			/* Real wake from a sender; loop to dequeue. */
+			return (MACH_E_TIMEOUT);
 		}
+		spin_unlock(&p->p_lock);
+		/* Real wake from a sender; loop to dequeue. */
 	}
+}
 
-	/* Port-set recv. */
+/* mach_msg_recv_timed on a port set, looked up and held. */
+static int
+recv_set(struct port_space *to, struct port_set *set,
+    struct mach_msg_header *buf, size_t buf_size, uint64_t timeout_ms,
+    uint64_t deadline)
+{
+	struct port	*p;
+	struct port_msg	*m;
+	struct thread	*self;
+	struct thread	*send_waiter;
+	int		 rv;
+
 	for (;;) {
 		spin_lock(&set->ps_lock);
 
@@ -1905,9 +1944,6 @@ mach_msg_recv_timed(struct port_space *to, mach_port_name_t recv_name,
 		/* Scan members for the first non-empty queue. */
 		for (p = set->ps_members_head; p != NULL;
 		    p = p->p_set_link) {
-			struct thread *send_waiter;
-			int rv;
-
 			spin_lock(&p->p_lock);
 			if (p->p_qhead != NULL) {
 				m = p->p_qhead;
@@ -1917,6 +1953,12 @@ mach_msg_recv_timed(struct port_space *to, mach_port_name_t recv_name,
 				p->p_qlen--;
 				send_waiter =
 				    port_extract_send_waiter_locked(p);
+				/*
+				 * A hold, as port_hold under the lock
+				 * already held: once the set's lock drops,
+				 * the member can die and go.
+				 */
+				p->p_refs++;
 				spin_unlock(&p->p_lock);
 				spin_unlock(&set->ps_lock);
 				rv = deliver_msg(to, p, m, buf, buf_size);
@@ -1924,6 +1966,7 @@ mach_msg_recv_timed(struct port_space *to, mach_port_name_t recv_name,
 					thread_wake(send_waiter);
 					thread_unhold(send_waiter);
 				}
+				port_release(p);
 				return (rv);
 			}
 			spin_unlock(&p->p_lock);
@@ -2072,6 +2115,7 @@ mach_msg_rpc(struct port_space *space, struct mach_msg_header *req,
 	reply_port->p_stash_size   = 0;
 	reply_port->p_stash_rv     = MACH_E_NOMSG;
 	spin_unlock(&reply_port->p_lock);
+	port_release(reply_port);
 
 	if (rv != MACH_MSG_OK) {
 		(void)port_deallocate(space, reply_name);
@@ -2204,6 +2248,7 @@ port_wait_selftest(void)
 		kprintf("port-wait: FAIL the port just made cannot be found\n");
 		return;
 	}
+	port_release(p);	/* this thread's right keeps it */
 
 	/*
 	 * 1. A park that declines to park: with th_wake_pending set,
@@ -2472,6 +2517,7 @@ port_send_selftest(void)
 		kprintf("port-send: FAIL the port just made cannot be found\n");
 		goto out;
 	}
+	port_release(p);	/* this thread's right keeps it */
 	for (i = 0; i < DEFAULT_QMAX; i++) {
 		ps_hdr(&hdr, MACH_MSG_TYPE_COPY_SEND, name, i);
 		rv = mach_msg_send_timed(kernel_space, &hdr,
@@ -2492,8 +2538,8 @@ port_send_selftest(void)
 	ps_hdr(&hdr, MACH_MSG_TYPE_MOVE_SEND, name, 1);
 	rv = mach_msg_send_timed(kernel_space, &hdr, MACH_TIMEOUT_NONE);
 	if (rv != MACH_E_TIMEOUT ||
-	    space_lookup(kernel_space, name, MACH_PORT_RIGHT_SEND,
-	    &rights) == NULL || p->p_refs != refs ||
+	    !space_denotes(kernel_space, name, MACH_PORT_RIGHT_SEND, p) ||
+	    p->p_refs != refs ||
 	    p->p_send_count != sends || p->p_qlen != DEFAULT_QMAX ||
 	    p->p_qresv != 0) {
 		kprintf("port-send: FAIL a send to a full queue with no wait "
@@ -2702,8 +2748,11 @@ pd_port(struct port_space *cs, mach_port_name_t *name, mach_port_name_t *cname)
 		return (NULL);
 	p = space_lookup(kernel_space, *name, MACH_PORT_RIGHT_RECEIVE,
 	    &rights);
-	if (p == NULL || space_install(cs, p, MACH_PORT_RIGHT_SEND, cname) !=
-	    MACH_MSG_OK)
+	if (p == NULL)
+		return (NULL);
+	/* The right at *name keeps it for the test. */
+	port_release(p);
+	if (space_install(cs, p, MACH_PORT_RIGHT_SEND, cname) != MACH_MSG_OK)
 		return (NULL);
 	return (p);
 }
@@ -2734,6 +2783,8 @@ port_destroyed_selftest(void)
 	cs = client->t_port_space;
 	n  = space_lookup(kernel_space, notify, MACH_PORT_RIGHT_RECEIVE,
 	    &rights);
+	if (n != NULL)
+		port_release(n);	/* the right at `notify' keeps it */
 	p  = pd_port(cs, &name, &cname);
 	if (n == NULL || p == NULL) {
 		kprintf("port-destroyed: FAIL no ports to test with\n");
@@ -2766,8 +2817,8 @@ port_destroyed_selftest(void)
 	(void)port_deallocate(kernel_space, name);
 	name = pd_take(notify, 0xD1);
 	if (name == MACH_PORT_NULL ||
-	    space_lookup(kernel_space, name, MACH_PORT_RIGHT_RECEIVE,
-	    &rights) != p || !pd_got(name, 0xA1) || !pd_got(name, 0xA2) ||
+	    !space_denotes(kernel_space, name, MACH_PORT_RIGHT_RECEIVE, p) ||
+	    !pd_got(name, 0xA1) || !pd_got(name, 0xA2) ||
 	    pd_send(cs, cname, 0xA3) != MACH_MSG_OK || !pd_got(name, 0xA3)) {
 		kprintf("port-destroyed: FAIL a deallocated receive right did "
 		    "not come back whole: the port, its queue, the client's "
@@ -2819,8 +2870,8 @@ port_destroyed_selftest(void)
 	task_deref(holder);
 	again = pd_take(notify, 0xD3);
 	if (again == MACH_PORT_NULL ||
-	    space_lookup(kernel_space, again, MACH_PORT_RIGHT_RECEIVE,
-	    &rights) != p || !pd_got(again, 0xB1)) {
+	    !space_denotes(kernel_space, again, MACH_PORT_RIGHT_RECEIVE, p) ||
+	    !pd_got(again, 0xB1)) {
 		kprintf("port-destroyed: FAIL a receive right whose task went "
 		    "away did not come back with its queue\n");
 		goto out;
@@ -2910,4 +2961,164 @@ out:
 		(void)port_deallocate(kernel_space, notify);
 	if (client != NULL)
 		task_deref(client);
+}
+
+/*
+ * Selftest: what a lookup's hold keeps.  Each scene frees a name while
+ * something still uses the object behind it; without the holds the
+ * object would be freed under the user, and the woken receiver would
+ * spin on a poisoned lock.
+ */
+static struct pd_recv	ph_parked;	/* static: outlives the frame */
+
+/* Park ph_parked on `name' and wait until `waiters' names it. */
+static bool
+ph_park(mach_port_name_t name, struct thread *volatile *waiters)
+{
+	unsigned int	i;
+
+	ph_parked.pr_name   = name;
+	ph_parked.pr_rv     = -1;
+	ph_parked.pr_done   = 0;
+	ph_parked.pr_thread = thread_create(kernel_task, pd_recv_entry,
+	    &ph_parked, "port-held");
+	if (ph_parked.pr_thread == NULL)
+		return (false);
+	thread_start(ph_parked.pr_thread);
+	for (i = 0; i < PS_WAIT_MS && *waiters != ph_parked.pr_thread; i++)
+		sched_nap_ms(1);
+	return (*waiters == ph_parked.pr_thread);
+}
+
+/* Wait for ph_parked to come back; its answer. */
+static int
+ph_unpark(void)
+{
+	unsigned int	i;
+
+	for (i = 0; i < PS_WAIT_MS && ph_parked.pr_done == 0; i++)
+		sched_nap_ms(1);
+	return (ph_parked.pr_done != 0 ? ph_parked.pr_rv : -1);
+}
+
+void
+port_hold_selftest(void)
+{
+	struct port_set		*set;
+	struct port		*p;
+	mach_port_name_t	 name, sname;
+	uint8_t			 rights;
+	int			 rv;
+
+	/*
+	 * 1. A receiver parked on a port whose receive right, its only
+	 *    right, is deallocated: it wakes to MACH_E_DEAD.
+	 */
+	name = port_allocate(kernel_space, MACH_PORT_RIGHT_RECEIVE);
+	p = name != MACH_PORT_NULL ? space_lookup(kernel_space, name,
+	    MACH_PORT_RIGHT_RECEIVE, &rights) : NULL;
+	if (p == NULL) {
+		kprintf("port-hold: FAIL no port to test with\n");
+		return;
+	}
+	port_release(p);	/* the right keeps it until the scene */
+	if (!ph_park(name, (struct thread *volatile *)&p->p_waiters_head)) {
+		kprintf("port-hold: FAIL no receiver parked on the port\n");
+		(void)port_deallocate(kernel_space, name);
+		return;
+	}
+	(void)port_deallocate(kernel_space, name);
+	rv = ph_unpark();
+	if (rv != MACH_E_DEAD) {
+		kprintf("port-hold: FAIL a receiver parked on a port "
+		    "deallocated under it answered %d\n", rv);
+		return;
+	}
+
+	/*
+	 * 2. The same on a port set: the set dies with its name, and the
+	 *    receiver parked on it wakes to MACH_E_DEAD; its member is let
+	 *    go.
+	 */
+	sname = port_set_allocate(kernel_space);
+	name  = port_allocate(kernel_space, MACH_PORT_RIGHT_RECEIVE);
+	set = sname != MACH_PORT_NULL ? space_lookup_set(kernel_space,
+	    sname) : NULL;
+	p = name != MACH_PORT_NULL ? space_lookup(kernel_space, name,
+	    MACH_PORT_RIGHT_RECEIVE, &rights) : NULL;
+	if (set == NULL || p == NULL ||
+	    port_set_insert(kernel_space, sname, name) != MACH_MSG_OK) {
+		kprintf("port-hold: FAIL no port set to test with\n");
+		return;
+	}
+	port_set_release(set);
+	if (!ph_park(sname,
+	    (struct thread *volatile *)&set->ps_waiters_head)) {
+		kprintf("port-hold: FAIL no receiver parked on the set\n");
+		return;
+	}
+	(void)port_deallocate(kernel_space, sname);
+	rv = ph_unpark();
+	if (rv != MACH_E_DEAD || p->p_set != NULL) {
+		kprintf("port-hold: FAIL a receiver parked on a set "
+		    "deallocated under it answered %d, or the member stayed "
+		    "in it\n", rv);
+		return;
+	}
+	port_release(p);
+
+	/*
+	 * 3. A member dies while the set is held: the membership's hold
+	 *    goes with it, and the set, its name gone, lasts until the
+	 *    last hold.
+	 */
+	sname = port_set_allocate(kernel_space);
+	set = sname != MACH_PORT_NULL ? space_lookup_set(kernel_space,
+	    sname) : NULL;
+	if (set == NULL ||
+	    port_set_insert(kernel_space, sname, name) != MACH_MSG_OK ||
+	    set->ps_holds != 2) {
+		kprintf("port-hold: FAIL a member does not hold its set\n");
+		return;
+	}
+	(void)port_deallocate(kernel_space, name);
+	name = MACH_PORT_NULL;
+	if (set->ps_holds != 1 || set->ps_member_count != 0) {
+		kprintf("port-hold: FAIL a member that died did not let its "
+		    "set go\n");
+		return;
+	}
+	(void)port_deallocate(kernel_space, sname);
+	if (!set->ps_dead || set->ps_holds != 1) {
+		kprintf("port-hold: FAIL a held set whose name went did not "
+		    "die, or was not still there\n");
+		return;
+	}
+	port_set_release(set);
+
+	/*
+	 * 4. The other way round: the set dies with a held member in it,
+	 *    which comes out of it and lives on.
+	 */
+	sname = port_set_allocate(kernel_space);
+	name  = port_allocate(kernel_space, MACH_PORT_RIGHT_RECEIVE);
+	p = name != MACH_PORT_NULL ? space_lookup(kernel_space, name,
+	    MACH_PORT_RIGHT_RECEIVE, &rights) : NULL;
+	if (sname == MACH_PORT_NULL || p == NULL ||
+	    port_set_insert(kernel_space, sname, name) != MACH_MSG_OK) {
+		kprintf("port-hold: FAIL no second set to test with\n");
+		return;
+	}
+	(void)port_deallocate(kernel_space, sname);
+	if (p->p_set != NULL || p->p_dead ||
+	    port_set_insert(kernel_space, sname, name) == MACH_MSG_OK) {
+		kprintf("port-hold: FAIL a member outlived its set badly\n");
+		return;
+	}
+	port_release(p);
+	(void)port_deallocate(kernel_space, name);
+
+	kprintf("port-hold: PASS -- receivers parked on a port and on a set "
+	    "whose names went woke to MACH_E_DEAD; a set and its member "
+	    "died in either order, each let go of the other\n");
 }

@@ -162,6 +162,7 @@ dev_reply_stream(const struct mach_msg_header *req, struct port_space *from,
 
 	rv = space_install(kernel_space, reply_port, MACH_PORT_RIGHT_SEND,
 	    &kernel_reply_name);
+	port_release(reply_port);
 	if (rv != MACH_MSG_OK)
 		return (rv);
 

@@ -628,6 +628,7 @@ task_reply_port(const struct mach_msg_header *req, struct port_space *from,
 		return (MACH_E_RIGHT);
 	rv = space_install(kernel_space, reply_port, MACH_PORT_RIGHT_SEND,
 	    &kreply);
+	port_release(reply_port);
 	if (rv != MACH_MSG_OK)
 		return (rv);
 

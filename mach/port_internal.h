@@ -20,7 +20,8 @@
  * port_space.c and port_msg.c share.  The public API is port.h.
  *
  * Field annotations: (c) constant after creation, (p) the object's own
- * lock (p_lock, or ps_lock for a set or space).
+ * lock (p_lock, or ps_lock for a set or space), (s) the ps_lock of the
+ * set the port is linked into.
  */
 
 /* ---- types ----------------------------------------------------------- */
@@ -46,7 +47,7 @@ struct port {
 	struct thread	*p_send_waiters_head;	/* (p) blocked on full queue */
 	struct thread	*p_send_waiters_tail;	/* (p)                       */
 	struct port_set	*p_set;			/* (p) set this port belongs */
-	struct port	*p_set_link;		/* (p) next in set members   */
+	struct port	*p_set_link;		/* (s) next in set members   */
 	uint8_t		 p_special;		/* (c) PORT_SPECIAL_* tag    */
 	void		*p_special_arg;		/* (c) SERVICE fn / TASK_SELF id */
 
@@ -87,6 +88,13 @@ struct port_set {
 	struct spinlock	 ps_lock;
 	uint64_t	 ps_id;			/* (c)                       */
 	uint32_t	 ps_refs;		/* (p) name-table refs       */
+	/*
+	 * (p) Holds that keep the memory, not the set, alive: a lookup in
+	 * flight, and one per member port (whoever clears the member's
+	 * p_set drops it).  The set dies with its last name ref and is
+	 * freed when the holds are gone too.
+	 */
+	uint32_t	 ps_holds;
 	bool		 ps_dead;		/* (p)                       */
 	size_t		 ps_member_count;	/* (p)                       */
 	struct port	*ps_members_head;	/* (p) SLL via p_set_link    */
@@ -205,15 +213,29 @@ struct port_set	*port_set_create(void);
 void		 port_set_free(struct port_set *);
 void		 port_set_ref(struct port_set *);
 void		 port_set_deref(struct port_set *);
+void		 port_set_hold(struct port_set *);
+void		 port_set_release(struct port_set *);
 
 /* port_space.c */
 int		 space_install(struct port_space *, struct port *p,
 		    uint8_t rights, mach_port_name_t *name_out);
 int		 space_install_no_ref(struct port_space *, struct port *p,
 		    uint8_t rights, mach_port_name_t *name_out);
+
+/*
+ * The port or set behind `name`, held (port_hold, port_set_hold) before
+ * the space lock drops: the caller port_releases it (port_set_release),
+ * and it stays in memory meanwhile whatever another thread does to the
+ * name.  The hold is no right; whether the right is still there is the
+ * caller's to check.
+ */
 struct port	*space_lookup(struct port_space *, mach_port_name_t name,
 		    uint8_t need_right, uint8_t *rights_out);
 struct port_set	*space_lookup_set(struct port_space *, mach_port_name_t);
+
+/* Whether `name` still names `p` with `need_right`; takes nothing. */
+bool		 space_denotes(struct port_space *, mach_port_name_t name,
+		    uint8_t need_right, const struct port *p);
 bool		 space_name_is_dead(struct port_space *, mach_port_name_t);
 int		 space_drop_one_right(struct port_space *,
 		    mach_port_name_t name, uint8_t right);
