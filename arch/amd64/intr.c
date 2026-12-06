@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cpu.h"
 #include "darwin.h"
 #include "ddb.h"
 #include "intr.h"
@@ -39,6 +40,24 @@ static irq_handler_t	irq_handlers[16];
  * different chips; the table tells the dispatcher which.
  */
 static irq_handler_t	local_handlers[IDT_NENTRIES - INTR_LOCAL_BASE];
+
+/*
+ * MSI vectors (intr.h).  An entry is filled before its vector is installed
+ * and never changes after, so the handler reads it without the lock.
+ */
+#define	INTR_MSI_N		(INTR_MSI_LAST - INTR_MSI_FIRST + 1)
+
+struct intr_msi {
+	void		(*im_fn)(void *);	/* (c) once allocated */
+	void		*im_arg;		/* (c)                */
+	uint64_t	 im_count;		/* (a)                */
+};
+
+static struct spinlock	msi_lock = SPINLOCK_INIT("intr-msi");
+static struct intr_msi	msi_table[INTR_MSI_N];	/* (msi_lock) to allocate */
+static unsigned int	msi_next;		/* (msi_lock)             */
+
+static void	intr_msi_entry(struct trapframe *tf);
 
 static const char *const exception_names[32] = {
 	"#DE divide-by-zero",
@@ -128,6 +147,13 @@ irq_install(unsigned int irq, irq_handler_t handler)
 		irq_handlers[irq] = handler;
 }
 
+irq_handler_t
+irq_handler(unsigned int irq)
+{
+
+	return (irq < 16 ? irq_handlers[irq] : NULL);
+}
+
 void
 intr_install_local(unsigned int vec, irq_handler_t handler)
 {
@@ -135,6 +161,57 @@ intr_install_local(unsigned int vec, irq_handler_t handler)
 	if (vec < INTR_LOCAL_BASE || vec >= IDT_NENTRIES)
 		return;
 	local_handlers[vec - INTR_LOCAL_BASE] = handler;
+}
+
+unsigned int
+intr_msi_alloc(void (*fn)(void *), void *arg)
+{
+	unsigned int	vec;
+
+	KASSERT(fn != NULL, "intr_msi_alloc: no handler");
+	spin_lock(&msi_lock);
+	if (msi_next == INTR_MSI_N) {
+		spin_unlock(&msi_lock);
+		return (0);
+	}
+	vec = INTR_MSI_FIRST + msi_next;
+	msi_table[msi_next].im_fn  = fn;
+	msi_table[msi_next].im_arg = arg;
+	msi_next++;
+	spin_unlock(&msi_lock);
+	intr_install_local(vec, intr_msi_entry);
+	return (vec);
+}
+
+void
+intr_msi_message(unsigned int vec, uint64_t *addr, uint32_t *data)
+{
+
+	KASSERT(vec >= INTR_MSI_FIRST && vec <= INTR_MSI_LAST,
+	    "intr_msi_message: not an MSI vector");
+	/* Intel SDM 3A 11.11: 0xFEE, destination id in 19:12, physical mode. */
+	*addr = 0xFEE00000ULL | ((uint64_t)(cpus[0].cp_lapic_id & 0xFF) << 12);
+	*data = vec;			/* fixed delivery, edge */
+}
+
+uint64_t
+intr_msi_count(unsigned int vec)
+{
+
+	if (vec < INTR_MSI_FIRST || vec > INTR_MSI_LAST)
+		return (0);
+	return (__atomic_load_n(&msi_table[vec - INTR_MSI_FIRST].im_count,
+	    __ATOMIC_RELAXED));
+}
+
+static void
+intr_msi_entry(struct trapframe *tf)
+{
+	struct intr_msi	*im;
+
+	im = &msi_table[tf->tf_trapno - INTR_MSI_FIRST];
+	__atomic_fetch_add(&im->im_count, 1, __ATOMIC_RELAXED);
+	im->im_fn(im->im_arg);
 }
 
 /*

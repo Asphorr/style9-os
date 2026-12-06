@@ -118,6 +118,10 @@ static uint64_t		 tlb_late_lines;/* (tlb_lock) ...of them, printed   */
 static uint64_t		 tlb_by_ipi;	/* (a) answered by the interrupt    */
 static uint64_t		 tlb_by_poll;	/* (a) answered from a spin loop    */
 
+/* Device window (pmap.h): a bump allocator; mappings are never undone. */
+static struct spinlock	 dev_lock = SPINLOCK_INIT("pmap-dev");
+static uint64_t		 dev_next = PMAP_DEV_BASE;	/* (dev_lock)  */
+
 static uint64_t	*table_va(uint64_t pte);
 static bool	 pmap_tlb_apply(void);
 static void	 pmap_invlpg_local(uint64_t va);
@@ -180,6 +184,15 @@ pmap_bootstrap(void)
 	__asm__ __volatile__ ("mov %%cr0, %0" : "=r"(cr0));
 	KASSERT((cr0 & CR0_WP) != 0,
 	    "pmap_bootstrap: CR0.WP is clear -- ring 0 ignores read-only");
+
+	/*
+	 * The device window's PDPT, now, before pmap_create first copies
+	 * PML4[1..511]: an entry made later would be missing from every task
+	 * created before it.
+	 */
+	if (ensure_table(kernel_pmap, kernel_pmap->pm_pml4,
+	    pml4_idx(PMAP_DEV_BASE), false) == NULL)
+		panic("pmap_bootstrap: no page for the device window");
 
 	pmap_tlb_init();
 
@@ -417,6 +430,42 @@ pmap_kremove(uint64_t va)
 {
 
 	return (pmap_remove(kernel_pmap, va));
+}
+
+volatile void *
+pmap_mapdev(uint64_t pa, size_t len)
+{
+	uint64_t	base;
+	uint64_t	first;
+	uint64_t	npages;
+	uint64_t	off;
+	uint64_t	i;
+
+	if (len == 0)
+		return (NULL);
+	first  = pa & ~(uint64_t)PAGE_MASK;
+	off    = pa - first;
+	npages = (off + len + PAGE_MASK) >> 12;
+
+	/*
+	 * The range is taken before it is filled and never given back, so a
+	 * failure part-way leaves a hole in the window and nothing else.
+	 */
+	spin_lock(&dev_lock);
+	if (npages > (PMAP_DEV_BASE + PMAP_DEV_SIZE - dev_next) >> 12) {
+		spin_unlock(&dev_lock);
+		return (NULL);
+	}
+	base = dev_next;
+	dev_next += npages << 12;
+	spin_unlock(&dev_lock);
+
+	for (i = 0; i < npages; i++) {
+		if (!pmap_kenter(base + (i << 12), first + (i << 12),
+		    VM_PROT_READ | VM_PROT_WRITE | PMAP_NOCACHE))
+			return (NULL);
+	}
+	return ((volatile void *)(uintptr_t)(base + off));
 }
 
 uint64_t

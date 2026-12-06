@@ -9,6 +9,7 @@
 #define	_MACHINE_ACPI_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /*
@@ -49,5 +50,25 @@ uint32_t	acpi_ioapic_gsi_base(void);
  * be masked before the IO APIC is used.
  */
 bool		acpi_pcat_compat(void);
+
+/*
+ * A PCI Express enhanced configuration (ECAM) region from the MCFG: bus b
+ * (ae_bus_start <= b <= ae_bus_end), device d, function f of `ae_segment'
+ * is the 4 KiB at ae_base + (b << 20 | d << 15 | f << 12).  ae_base is where
+ * bus 0 would be, whatever bus the region starts at.
+ */
+struct acpi_ecam {
+	uint64_t	ae_base;
+	uint16_t	ae_segment;
+	uint8_t		ae_bus_start;
+	uint8_t		ae_bus_end;
+};
+
+/*
+ * The MCFG's regions, up to `max' of them, into `out'; returns how many.
+ * Zero when there is no ACPI or no MCFG: configuration space is then
+ * reachable only through the legacy ports, 256 bytes per function.
+ */
+size_t		acpi_mcfg(struct acpi_ecam *out, size_t max);
 
 #endif /* !_MACHINE_ACPI_H_ */

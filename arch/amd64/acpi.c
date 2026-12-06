@@ -122,6 +122,21 @@ struct acpi_madt_x2apic {
 #define	ACPI_LAPIC_ENABLED	(1u << 0)
 #define	ACPI_LAPIC_ONLINE_CAP	(1u << 1)
 
+/* PCI Firmware Specification 3.2, 4.1.2: MCFG, then 16-byte allocations. */
+struct acpi_mcfg {
+	struct acpi_sdt	mc_hdr;
+	uint8_t		mc_reserved[8];
+} __attribute__((packed));
+
+struct acpi_mcfg_alloc {
+	uint64_t	ma_base;
+	uint16_t	ma_segment;
+	uint8_t		ma_bus_start;
+	uint8_t		ma_bus_end;
+	uint32_t	ma_reserved;
+} __attribute__((packed));
+
+static const struct acpi_rsdp *acpi_root;	/* (c) the RSDP found */
 static uint64_t	acpi_lapic_base;	/* (c) as the MADT describes it */
 static uint64_t	acpi_ioapic_base;	/* (c)                          */
 static uint32_t	acpi_ioapic_gsi;	/* (c)                          */
@@ -483,6 +498,7 @@ acpi_madt_probe(void)
 		return (false);
 	}
 
+	acpi_root = rp;
 	kprintf("acpi: rsdp at %p, revision %u, oem '%c%c%c%c%c%c'\n",
 	    (const void *)rp, (unsigned int)rp->rp_revision,
 	    rp->rp_oemid[0], rp->rp_oemid[1], rp->rp_oemid[2],
@@ -556,4 +572,37 @@ acpi_pcat_compat(void)
 {
 
 	return (acpi_has_8259);
+}
+
+size_t
+acpi_mcfg(struct acpi_ecam *out, size_t max)
+{
+	const struct acpi_mcfg_alloc	*ma;
+	const struct acpi_sdt		*sdt;
+	const uint8_t			*p;
+	const uint8_t			*end;
+	size_t				 n;
+
+	if (acpi_root == NULL)
+		acpi_root = acpi_find_rsdp();
+	if (acpi_root == NULL)
+		return (0);
+	sdt = acpi_find_table(acpi_root, "MCFG");
+	if (sdt == NULL || sdt->sh_length < sizeof(struct acpi_mcfg))
+		return (0);
+
+	n   = 0;
+	p   = (const uint8_t *)sdt + sizeof(struct acpi_mcfg);
+	end = (const uint8_t *)sdt + sdt->sh_length;
+	for (; p + sizeof(*ma) <= end && n < max; p += sizeof(*ma)) {
+		ma = (const struct acpi_mcfg_alloc *)(const void *)p;
+		if (ma->ma_base == 0 || ma->ma_bus_end < ma->ma_bus_start)
+			continue;
+		out[n].ae_base      = ma->ma_base;
+		out[n].ae_segment   = ma->ma_segment;
+		out[n].ae_bus_start = ma->ma_bus_start;
+		out[n].ae_bus_end   = ma->ma_bus_end;
+		n++;
+	}
+	return (n);
 }

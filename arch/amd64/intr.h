@@ -52,6 +52,9 @@ typedef void (*irq_handler_t)(struct trapframe *);
 void	intr_dispatch(struct trapframe *);
 void	irq_install(unsigned int irq, irq_handler_t);
 
+/* The handler on 8259 line `irq', or NULL. */
+irq_handler_t	irq_handler(unsigned int irq);
+
 /* First vector above the 8259's window: the local APIC's from here up. */
 #define	INTR_LOCAL_BASE		48
 
@@ -73,6 +76,27 @@ void	irq_install(unsigned int irq, irq_handler_t);
  * to nobody, as the spurious vector requires.
  */
 void	intr_install_local(unsigned int vec, irq_handler_t);
+
+/*
+ * Message-signalled interrupts.  A device raises one by writing a data word
+ * to an address; the write reaches a local APIC as a vector, with no 8259
+ * line, no sharing and no IO APIC routing.  The vectors are a pool between
+ * the 8259 window and the IPIs, each calling its own fn(arg) and
+ * acknowledged to the APIC.  Edge-triggered, physical destination, fixed
+ * delivery to the boot processor.
+ */
+#define	INTR_MSI_FIRST		0x50
+#define	INTR_MSI_LAST		0xDF
+
+/* Take a vector and bind fn(arg) to it.  Returns 0 when none is left. */
+unsigned int	intr_msi_alloc(void (*fn)(void *), void *arg);
+
+/* The address and data word that raise `vec' (intr_msi_alloc's). */
+void		intr_msi_message(unsigned int vec, uint64_t *addr,
+		    uint32_t *data);
+
+/* How many times each allocated vector has fired, for diagnostics. */
+uint64_t	intr_msi_count(unsigned int vec);
 
 /*
  * Resume ring 3 through a hand-built trapframe (isr.S).  Restores all 15

@@ -68,6 +68,27 @@ inw(uint16_t port)
 	return (val);
 }
 
+/* 32-bit port I/O, e.g. PCI configuration mechanism #1 (0xCF8/0xCFC). */
+static inline void
+outl(uint16_t port, uint32_t val)
+{
+
+	__asm__ __volatile__ ("outl %0, %1"
+	    :
+	    : "a"(val), "Nd"(port));
+}
+
+static inline uint32_t
+inl(uint16_t port)
+{
+	uint32_t	val;
+
+	__asm__ __volatile__ ("inl %1, %0"
+	    : "=a"(val)
+	    : "Nd"(port));
+	return (val);
+}
+
 static inline void
 insw(uint16_t port, void *buf, uint32_t count)
 {

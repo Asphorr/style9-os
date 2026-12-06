@@ -9,6 +9,7 @@
 #define	_MACHINE_PMAP_H_
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /*
@@ -68,6 +69,25 @@ void		 pmap_activate(struct pmap *);
 bool		pmap_kenter(uint64_t va, uint64_t pa, uint32_t flags);
 bool		pmap_kremove(uint64_t va);
 uint64_t	pmap_kextract(uint64_t va);
+
+/*
+ * Device window: one PML4 slot in the upper half, its PDPT made by
+ * pmap_bootstrap, so every task shares it from creation and a mapping added
+ * at any later time is visible under every CR3 -- an interrupt handler
+ * touches device registers on whatever pmap it lands in.  Identity-mapped
+ * MMIO (the LAPIC) works only for PDPT-0 slots that existed when a task was
+ * created; device registers anywhere in the physical space go here.
+ */
+#define	PMAP_DEV_BASE		0xFFFFFE0000000000ULL	/* PML4[508] */
+#define	PMAP_DEV_SIZE		((uint64_t)1 << 39)	/* 512 GiB    */
+
+/*
+ * Map `len' bytes of device registers at physical `pa', uncacheable and
+ * no-execute, in the device window; returns the kernel VA of `pa' itself
+ * (the in-page offset kept), or NULL when the window or the page-table
+ * memory runs out.  Mappings are permanent: devices are not detached.
+ */
+volatile void	*pmap_mapdev(uint64_t pa, size_t len);
 
 /*
  * Drop one page's translation here and on every other online CPU, and
