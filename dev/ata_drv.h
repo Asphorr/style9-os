@@ -55,10 +55,8 @@ int	ata_ksync(unsigned drive_idx);
 void	ata_irq_stats(void);
 
 /*
- * Commands started on a channel that already had one in flight, both
- * channels.  A transfer releases ch_lock while it sleeps for the interrupt,
- * so the channel is unowned mid-command; this counts entries into that
- * window.  Readable at any time.
+ * Commands, both channels, that waited for the one in flight to finish:
+ * a command owns its channel until it ends.  Readable at any time.
  */
 uint32_t	ata_overlaps(void);
 

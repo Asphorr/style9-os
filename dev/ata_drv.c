@@ -141,9 +141,9 @@ struct ata_channel {
 	volatile uint32_t	  ch_n_irq;	/* diagnostics */
 	volatile uint32_t	  ch_n_block;	/* diagnostics */
 	/*
-	 * Who has a command in flight, and how often another thread started
-	 * one anyway.  ch_lock does not exclude that: ata_wait_intr releases
-	 * it to sleep, so the channel is unowned for most of a command.
+	 * Who has a command in flight, and how often another thread waited
+	 * for it to finish.  ch_lock alone cannot exclude a second command:
+	 * ata_wait_intr releases it to sleep.
 	 */
 	struct thread	*volatile ch_cmd_owner;		/* (l) */
 	volatile uint32_t	  ch_n_overlap;		/* (l) */
@@ -599,10 +599,10 @@ ata_identify(struct ata_drive *d)
 /* ---- READ / WRITE -------------------------------------------------- */
 
 /*
- * One PIO transfer (ata_write likewise), run under ch_lock so a sibling
- * drive on the channel cannot rewrite the task-file registers mid-command
- * -- except while a read parks in ata_wait_intr with the lock released
- * (see ch_cmd_owner).  Returns MACH_MSG_OK or MACH_E_*.
+ * One PIO transfer (ata_write likewise), owning the channel (ata_cmd_claim)
+ * so no other command, on this drive or its sibling, rewrites the task-file
+ * registers mid-command, even while a read parks in ata_wait_intr with
+ * ch_lock released.  Returns MACH_MSG_OK or MACH_E_*.
  */
 static int
 ata_read(struct ata_drive *d, uint64_t lba, uint32_t count, void *buf)
@@ -1008,17 +1008,25 @@ ata_wait_idle(struct ata_channel *ch)
 }
 
 /*
- * The two ends of a command, called with ch_lock held.  Claiming excludes
- * nobody: it records who is mid-command and counts (ch_n_overlap) the times
- * another thread began one anyway, which ch_lock cannot prevent because
- * ata_wait_intr releases it to sleep.
+ * The two ends of a command, called with ch_lock held.  A command owns the
+ * channel from claim to release: the task-file registers are one set for
+ * master and slave, and ata_wait_intr releases ch_lock to sleep, so a
+ * second command begun meanwhile would interleave with the first.  Claim
+ * waits for the owner (ch_n_overlap counts the waits); every owner's
+ * command ends within its deadlines.
  */
 static void
 ata_cmd_claim(struct ata_channel *ch)
 {
 
-	if (ch->ch_cmd_owner != NULL && ch->ch_cmd_owner != current_thread)
+	KASSERT(ch->ch_cmd_owner != current_thread,
+	    "ata_cmd_claim: this thread already owns the channel");
+	while (ch->ch_cmd_owner != NULL) {
 		ch->ch_n_overlap++;
+		thread_block_release(THREAD_BLOCK_SLEEP,
+		    (void *)(uintptr_t)&ch->ch_cmd_owner, &ch->ch_lock);
+		spin_lock(&ch->ch_lock);
+	}
 	ch->ch_cmd_owner = current_thread;
 }
 
@@ -1027,6 +1035,7 @@ ata_cmd_release(struct ata_channel *ch)
 {
 
 	ch->ch_cmd_owner = NULL;
+	(void)sched_wakeup((void *)(uintptr_t)&ch->ch_cmd_owner);
 }
 
 /*
@@ -1295,7 +1304,7 @@ ata_irq_stats(void)
 
 	for (ci = 0; ci < 2; ci++)
 		kprintf("ata: channel %u -- %u interrupts, %u blocking waits, "
-		    "%u begun on a busy channel, %u interrupt(s) never came, "
+		    "%u wait(s) for the channel, %u interrupt(s) never came, "
 		    "%u sector(s) drained from a port left full\n",
 		    (unsigned)ci, (unsigned)channels[ci].ch_n_irq,
 		    (unsigned)channels[ci].ch_n_block,
