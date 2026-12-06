@@ -685,6 +685,7 @@ kmain_memory_smoke(void)
 		panic("smoke: pmm_alloc_page returned PA_INVALID");
 	kprintf("  pmm_alloc_page = 0x%llx\n", (unsigned long long)pa);
 	pmm_free_page(pa);
+	pmm_selftest();
 
 	pmm_stats();
 	pmap_stats();

@@ -42,6 +42,15 @@ static uint64_t		 pmm_n_lastref;		/* (p) frees that freed     */
 
 static struct spinlock	pmm_lock = SPINLOCK_INIT("pmm");
 
+/* No frame: what the searches below answer when they find none. */
+#define	PMM_NONE	UINT64_MAX
+
+static uint64_t		 find_free(const uint64_t *bm, uint64_t nbits,
+			    uint64_t from);
+static uint64_t		 find_run(const uint64_t *bm, uint64_t from,
+			    uint64_t to, size_t npages);
+static uint64_t		 pick_run(const uint64_t *bm, uint64_t nbits,
+			    uint64_t hint, size_t npages);
 static void		 mark_used(uint64_t idx);
 static void		 mark_free(uint64_t idx);
 static bool		 is_used(uint64_t idx);
@@ -187,36 +196,28 @@ pmm_init(void)
 uint64_t
 pmm_alloc_page(void)
 {
-	uint64_t	idx, start;
+	uint64_t	idx;
 
 	spin_lock(&pmm_lock);
-
-	start = pmm_alloc_hint;
-	for (uint64_t i = 0; i < pmm_managed_pages; i++) {
-		idx = start + i;
-		if (idx >= pmm_managed_pages)
-			idx -= pmm_managed_pages;
-
-		if (!is_used(idx)) {
-			mark_used(idx);
-			ref_set(idx, 1);
-			pmm_used_count++;
-			pmm_alloc_hint = idx + 1;
-			if (pmm_alloc_hint >= pmm_managed_pages)
-				pmm_alloc_hint = 0;
-			spin_unlock(&pmm_lock);
-			return (pa_from_index(idx));
-		}
+	idx = find_free(pmm_bitmap, pmm_managed_pages, pmm_alloc_hint);
+	if (idx == PMM_NONE) {
+		spin_unlock(&pmm_lock);
+		return (PA_INVALID);
 	}
-
+	mark_used(idx);
+	ref_set(idx, 1);
+	pmm_used_count++;
+	pmm_alloc_hint = idx + 1;
+	if (pmm_alloc_hint >= pmm_managed_pages)
+		pmm_alloc_hint = 0;
 	spin_unlock(&pmm_lock);
-	return (PA_INVALID);
+	return (pa_from_index(idx));
 }
 
 uint64_t
 pmm_alloc_pages(size_t npages)
 {
-	uint64_t	idx, run, start;
+	uint64_t	start;
 	size_t		j;
 
 	if (npages == 0)
@@ -225,55 +226,116 @@ pmm_alloc_pages(size_t npages)
 		return (pmm_alloc_page());
 
 	spin_lock(&pmm_lock);
-
-	for (start = pmm_alloc_hint;
-	    start + npages <= pmm_managed_pages;
-	    start++) {
-		run = 0;
-		while (run < npages && !is_used(start + run))
-			run++;
-
-		if (run == npages) {
-			for (j = 0; j < npages; j++) {
-				mark_used(start + j);
-				ref_set(start + j, 1);
-			}
-			pmm_used_count += npages;
-			pmm_alloc_hint = start + npages;
-			idx = start;
-			spin_unlock(&pmm_lock);
-			return (pa_from_index(idx));
-		}
-
-		/* Skip past the occupied page we just hit. */
-		start += run;
+	start = pick_run(pmm_bitmap, pmm_managed_pages, pmm_alloc_hint,
+	    npages);
+	if (start == PMM_NONE) {
+		spin_unlock(&pmm_lock);
+		return (PA_INVALID);
 	}
-
-	/* Restart from the bottom on wrap-around. */
-	for (start = 0;
-	    start + npages <= pmm_alloc_hint;
-	    start++) {
-		run = 0;
-		while (run < npages && !is_used(start + run))
-			run++;
-
-		if (run == npages) {
-			for (j = 0; j < npages; j++) {
-				mark_used(start + j);
-				ref_set(start + j, 1);
-			}
-			pmm_used_count += npages;
-			pmm_alloc_hint = start + npages;
-			idx = start;
-			spin_unlock(&pmm_lock);
-			return (pa_from_index(idx));
-		}
-
-		start += run;
+	for (j = 0; j < npages; j++) {
+		mark_used(start + j);
+		ref_set(start + j, 1);
 	}
-
+	pmm_used_count += npages;
+	pmm_alloc_hint = start + npages;
+	if (pmm_alloc_hint >= pmm_managed_pages)
+		pmm_alloc_hint = 0;
 	spin_unlock(&pmm_lock);
-	return (PA_INVALID);
+	return (pa_from_index(start));
+}
+
+/*
+ * The first free frame at or after `from', else the first below it, in a
+ * bitmap of `nbits' frames (bits past them set), or PMM_NONE.  A word at a
+ * time: a full word is passed over whole.
+ */
+static uint64_t
+find_free(const uint64_t *bm, uint64_t nbits, uint64_t from)
+{
+	uint64_t	nwords, first, w, i, bits, idx;
+
+	nwords = (nbits + 63) / 64;
+	if (nwords == 0)
+		return (PMM_NONE);
+	first = (from / 64) % nwords;
+	/* The first word twice: from `from' up, and at the end below it. */
+	for (i = 0; i <= nwords; i++) {
+		w = (first + i) % nwords;
+		bits = ~bm[w];
+		if (i == 0)
+			bits &= ~(uint64_t)0 << (from % 64);
+		if (bits == 0)
+			continue;
+		idx = w * 64 + (uint64_t)__builtin_ctzll(bits);
+		if (idx < nbits)
+			return (idx);
+	}
+	return (PMM_NONE);
+}
+
+/*
+ * The first frame in [from, to) that starts `npages' free frames all
+ * below `to', or PMM_NONE.  Whole words where it can: a full one breaks
+ * the run at once, an empty one adds 64 to it.
+ */
+static uint64_t
+find_run(const uint64_t *bm, uint64_t from, uint64_t to, size_t npages)
+{
+	uint64_t	idx, start, run, word;
+
+	run = 0;
+	start = from;
+	idx = from;
+	while (idx < to) {
+		if (idx % 64 == 0 && idx + 64 <= to) {
+			word = bm[idx / 64];
+			if (word == ~(uint64_t)0) {
+				run = 0;
+				idx += 64;
+				continue;
+			}
+			if (word == 0) {
+				if (run == 0)
+					start = idx;
+				run += 64;
+				idx += 64;
+				if (run >= npages)
+					return (start);
+				continue;
+			}
+		}
+		if ((bm[idx / 64] & ((uint64_t)1 << (idx % 64))) != 0) {
+			run = 0;
+		} else {
+			if (run == 0)
+				start = idx;
+			if (++run >= npages)
+				return (start);
+		}
+		idx++;
+	}
+	return (PMM_NONE);
+}
+
+/*
+ * A run of `npages' free frames: from the hint up, then from the bottom,
+ * the second pass reaching far enough to take a run that starts below the
+ * hint and ends above it.
+ */
+static uint64_t
+pick_run(const uint64_t *bm, uint64_t nbits, uint64_t hint, size_t npages)
+{
+	uint64_t	start, end;
+
+	if (hint >= nbits)
+		hint = 0;
+	start = find_run(bm, hint, nbits, npages);
+	if (start != PMM_NONE || hint == 0)
+		return (start);
+	end = hint + npages - 1;
+	if (end > nbits)
+		end = nbits;
+	return (find_run(bm, 0, end, npages));
 }
 
 /*
@@ -462,6 +524,83 @@ pmm_stats(void)
 	    (unsigned long long)shared,
 	    (unsigned long long)nref,
 	    (unsigned long long)lastref);
+}
+
+/* Mark frames [a, b) free in a made-up bitmap. */
+static void
+selftest_clear(uint64_t *bm, uint64_t a, uint64_t b)
+{
+
+	for (; a < b; a++)
+		bm[a / 64] &= ~((uint64_t)1 << (a % 64));
+}
+
+void
+pmm_selftest(void)
+{
+	uint64_t	bm[3];
+	uint64_t	pa;
+	int		bad;
+
+	bad = 0;
+
+	/* A run across the hint, which both passes used to miss. */
+	bm[0] = bm[1] = bm[2] = ~(uint64_t)0;
+	selftest_clear(bm, 98, 102);
+	if (pick_run(bm, 192, 100, 4) != 98) {
+		kprintf("pmm: FAIL a run across the hint was not found\n");
+		bad++;
+	}
+
+	/* A run across a word boundary; one frame more is too many. */
+	bm[0] = bm[1] = bm[2] = ~(uint64_t)0;
+	selftest_clear(bm, 60, 70);
+	if (pick_run(bm, 192, 0, 10) != 60 ||
+	    pick_run(bm, 192, 0, 11) != PMM_NONE) {
+		kprintf("pmm: FAIL a run across a word boundary\n");
+		bad++;
+	}
+
+	/* An empty word counts whole, and a run may go on past it. */
+	bm[0] = bm[1] = bm[2] = ~(uint64_t)0;
+	selftest_clear(bm, 64, 131);
+	if (pick_run(bm, 192, 0, 67) != 64 ||
+	    pick_run(bm, 192, 0, 68) != PMM_NONE) {
+		kprintf("pmm: FAIL a run through an empty word\n");
+		bad++;
+	}
+
+	/*
+	 * One free frame, below where the search starts, is found by the
+	 * wrap; a free bit past the managed frames never is.
+	 */
+	bm[0] = bm[1] = bm[2] = ~(uint64_t)0;
+	selftest_clear(bm, 5, 6);
+	selftest_clear(bm, 133, 134);
+	if (find_free(bm, 130, 100) != 5 ||
+	    find_free(bm, 130, 5) != 5) {
+		kprintf("pmm: FAIL a free frame below the hint was missed\n");
+		bad++;
+	}
+	bm[0] = ~(uint64_t)0;
+	if (find_free(bm, 130, 0) != PMM_NONE) {
+		kprintf("pmm: FAIL a frame past the managed ones was taken\n");
+		bad++;
+	}
+
+	/* The allocator itself: a run, each frame with one owner. */
+	pa = pmm_alloc_pages(3);
+	if (pa == PA_INVALID || pmm_page_refs(pa) != 1 ||
+	    pmm_page_refs(pa + 2 * PAGE_SIZE) != 1) {
+		kprintf("pmm: FAIL a three-frame run\n");
+		bad++;
+	}
+	if (pa != PA_INVALID)
+		pmm_free_pages(pa, 3);
+
+	if (bad == 0)
+		kprintf("pmm: PASS -- runs across the hint and across words, "
+		    "a free frame below the hint, none past the end\n");
 }
 
 /* ---- internals ---------------------------------------------------------- */

@@ -81,6 +81,13 @@ size_t		 pmm_used_pages(void);
 void		 pmm_stats(void);
 
 /*
+ * Boot selftest: the free-frame and run searches on made-up bitmaps (a
+ * run across the hint, across words, through an empty word; a frame
+ * below the hint; none past the end), then a run from the allocator.
+ */
+void		 pmm_selftest(void);
+
+/*
  * A managed physical address as a kernel VA, through the boot identity
  * map.  Everyone goes through here, so a higher-half direct map is a
  * one-function change.
