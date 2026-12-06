@@ -686,6 +686,7 @@ kmain_memory_smoke(void)
 	kprintf("  pmm_alloc_page = 0x%llx\n", (unsigned long long)pa);
 	pmm_free_page(pa);
 	pmm_selftest();
+	kmem_selftest();
 
 	pmm_stats();
 	pmap_stats();
