@@ -33,6 +33,9 @@ param(
     # extra vCPUs sit in the firmware's halt loop until the kernel starts them,
     # which costs the host nothing.
     [int]    $Smp          = 4,
+    # q35 puts the disks on an AHCI controller (PCIe, ECAM, MSI); 'pc' puts
+    # them on the PIIX's legacy IDE channels, the ATA PIO driver's ground.
+    [string] $Machine      = 'q35',
     # A second disk the kernel's write tests may destroy, made here if absent
     # and marked in sector 0 (DISK_SCRATCH_MAGIC, dev/disk.h); the kernel
     # writes no disk without that mark.
@@ -63,6 +66,7 @@ Remove-Item $LogFile -ErrorAction SilentlyContinue
 $logFwd = $LogFile.Replace('\','/')
 
 $qemuArgs = @(
+    '-M',       $Machine,
     '-cpu',     $Cpu,
     '-smp',     $Smp,
     '-kernel',  $Kernel,
@@ -90,7 +94,7 @@ if (-not $NoDisk -and -not $NoScratch) {
             $fs.Close()
         }
     }
-    # index=1: the primary slave.
+    # index=1: the second AHCI port on q35, the primary slave on pc.
     $qemuArgs += @('-drive', "file=$Scratch,format=raw,if=ide,index=1")
 }
 if ($MonitorPort -gt 0) {

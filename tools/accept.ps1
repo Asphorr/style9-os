@@ -30,6 +30,8 @@ param(
     [int]    $Boots      = 3,
     [int]    $TimeoutSec = 300,
     [string] $Root       = 'D:\style9\os',
+    [string] $Machine    = 'q35',	# run.ps1's; 'pc' for the ATA path
+    [string] $Cpu        = 'Nehalem',
     [switch] $Fresh
 )
 
@@ -98,7 +100,8 @@ while ($b -le $Boots) {
     Stop-Wsl
     Remove-Item $log -ErrorAction SilentlyContinue
     Write-Host "[accept] boot $b/$Boots"
-    & (Join-Path $Root 'tools\run.ps1') -Disk $disk | Out-Null
+    & (Join-Path $Root 'tools\run.ps1') -Disk $disk -Machine $Machine `
+        -Cpu $Cpu | Out-Null
 
     # WAITING FOR ONE TEST IS NOT WAITING FOR THE BOOT.  This used to stop at
     # `filewrite: done` and kill QEMU, but filewrite is followed by ttyprobe,

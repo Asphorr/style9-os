@@ -66,6 +66,11 @@ QEMU_CPU = Nehalem
 # default; override with `make run QEMU_SMP=1' to boot as a uniprocessor.
 QEMU_SMP ?= 4
 
+# q35: an ICH9 with the disks on its AHCI controller, PCI Express ECAM in the
+# MCFG, MSI.  `pc' (i440fx) puts them on the PIIX's legacy IDE channels
+# instead, which is how the ATA PIO driver gets exercised.
+QEMU_MACHINE ?= q35
+
 # Directories that contain sources and their public headers.  Listed in
 # include-search order: arch first so e.g. machine/io.h-style headers
 # would shadow generic, then kern, vm, fs, dev, mach, test.  mach/ holds
@@ -166,6 +171,7 @@ OBJS	= \
 	$(OBJDIR)/uart_drv.o	\
 	$(OBJDIR)/pci.o		\
 	$(OBJDIR)/disk.o	\
+	$(OBJDIR)/ahci.o	\
 	$(OBJDIR)/ata_drv.o	\
 	$(OBJDIR)/rtc.o		\
 	$(OBJDIR)/dev_subsystem.o \
@@ -888,8 +894,8 @@ $(DISKIMG): $(DISKFIX) | $(OBJDIR)
 	@printf 'disk: %s\n' $@
 
 run: kernel.elf $(DISKIMG)
-	$(QEMU) -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -kernel kernel.elf	\
-	    -no-reboot							\
+	$(QEMU) -M $(QEMU_MACHINE) -cpu $(QEMU_CPU) -smp $(QEMU_SMP)	\
+	    -kernel kernel.elf -no-reboot				\
 	    -drive file=$(DISKIMG),format=raw,if=ide,index=0,media=disk
 
 # `make log` boots the kernel headlessly with debugcon routed to QEMU's
@@ -902,8 +908,8 @@ LOGSEC	?= 2
 log: kernel.elf $(DISKIMG)
 	@mkdir -p $(OBJDIR)
 	@rm -f $(LOGFILE)
-	@($(QEMU) -cpu $(QEMU_CPU) -smp $(QEMU_SMP) -kernel kernel.elf		\
-	    -no-reboot -display none						\
+	@($(QEMU) -M $(QEMU_MACHINE) -cpu $(QEMU_CPU) -smp $(QEMU_SMP)	\
+	    -kernel kernel.elf -no-reboot -display none				\
 	    -drive file=$(DISKIMG),format=raw,if=ide,index=0,media=disk		\
 	    -serial file:$$PWD/$(LOGFILE) 2>/dev/null &);			\
 	  sleep $(LOGSEC);							\

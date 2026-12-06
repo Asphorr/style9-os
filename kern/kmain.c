@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 
+#include "ahci.h"
 #include "ata_drv.h"
 #include "apfs.h"
 #include "bio.h"
@@ -205,8 +206,8 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	uart_drv_init();
 	/*
 	 * The disks arrive through PCI: every function found, then offered
-	 * to the drivers (ata for an IDE function).  With no PCI at all,
-	 * whatever disks there are sit on the legacy ATA ports.
+	 * to the drivers (ahci, or ata for an IDE function).  With no PCI at
+	 * all, whatever disks there are sit on the legacy ATA ports.
 	 */
 	if (pci_init() != 0) {
 		pci_attach_all();
@@ -231,11 +232,15 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 
 	/*
 	 * The disks themselves, under the cache: disk0 read only, the scratch
-	 * disk (if the host attached one) written.
+	 * disk (if the host attached one) written, then the AHCI driver's own
+	 * paths -- both interrupt kinds and error recovery, the latter on the
+	 * scratch disk -- which the scratch test must have found first.
 	 */
 	disk_selftest();
 	disk_scratch_selftest();
+	ahci_selftest();
 	disk_stats();
+	ahci_stats();
 
 	/*
 	 * The filesystem self-tests.  The order is load-bearing where noted.
@@ -484,6 +489,7 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 		bio_stats();
 		ata_irq_stats();
 		disk_stats();
+		ahci_stats();
 		kmem_stats();
 	}
 
