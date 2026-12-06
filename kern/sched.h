@@ -270,4 +270,12 @@ void		preempt_disable(void);
 void		preempt_enable(void);
 bool		preempt_is_enabled(void);
 
+/*
+ * preempt_enable without its schedule point, for intr_dispatch: a handler
+ * runs with preemption off, so a spin_unlock in it cannot switch threads
+ * before the EOI, and whatever it made due waits for the dispatcher's own
+ * schedule point after the EOI.
+ */
+void		preempt_enable_noresched(void);
+
 #endif /* !_SYS_SCHED_H_ */

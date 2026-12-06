@@ -214,9 +214,16 @@ intr_dispatch(struct trapframe *tf)
 
 	if (tf->tf_trapno < 48) {
 		irq = (unsigned int)(tf->tf_trapno - 32);
+		/*
+		 * Handlers run with preemption off: a spin_unlock in one
+		 * would otherwise switch threads before the EOI, and the
+		 * line stays in service until that thread comes back.
+		 */
+		preempt_disable();
 		if (irq_handlers[irq] != NULL)
 			irq_handlers[irq](tf);
 		pic_eoi(irq);
+		preempt_enable_noresched();
 
 		/*
 		 * Wake threads whose deadline has passed.  Here, after
@@ -258,8 +265,17 @@ intr_dispatch(struct trapframe *tf)
 
 		vec = (unsigned int)(tf->tf_trapno - INTR_LOCAL_BASE);
 		if (local_handlers[vec] != NULL) {
+			/*
+			 * Preemption off for the handler, as on the 8259
+			 * path.  A switch before the EOI leaves the vector in
+			 * service on this APIC, and if the thread resumes on
+			 * another CPU its EOI goes there: this CPU then
+			 * blocks the vector, and every one below it, for good.
+			 */
+			preempt_disable();
 			local_handlers[vec](tf);
 			lapic_eoi();
+			preempt_enable_noresched();
 
 			/*
 			 * Preempt point, after the EOI.  An in-service

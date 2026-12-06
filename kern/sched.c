@@ -1372,6 +1372,15 @@ preempt_disable(void)
 }
 
 void
+preempt_enable_noresched(void)
+{
+	int	n;
+
+	n = __atomic_sub_fetch(&preempt_count, 1, __ATOMIC_SEQ_CST);
+	KASSERT(n >= 0, "preempt_enable_noresched: count underflow");
+}
+
+void
 preempt_enable(void)
 {
 	int	n;
