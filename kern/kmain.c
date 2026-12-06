@@ -10,6 +10,7 @@
 #include "ata_drv.h"
 #include "apfs.h"
 #include "bio.h"
+#include "disk.h"
 #include "fat.h"
 #include "fs.h"
 #include "fs_txn.h"
@@ -202,13 +203,17 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	mouse_init();
 	mouse_drv_init();
 	uart_drv_init();
-	/* Every PCI function found, then offered to the drivers. */
+	/*
+	 * The disks arrive through PCI: every function found, then offered
+	 * to the drivers (ata for an IDE function).  With no PCI at all,
+	 * whatever disks there are sit on the legacy ATA ports.
+	 */
 	if (pci_init() != 0) {
 		pci_attach_all();
 		pci_print_all();
 		pci_selftest();
-	}
-	ata_drv_init();
+	} else
+		ata_drv_init();
 	bio_init();		/* before any filesystem reads a block */
 	fs_fat_init();
 	fs_apfs_init();
@@ -223,6 +228,14 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	 */
 	bio_stats();
 	ata_irq_stats();
+
+	/*
+	 * The disks themselves, under the cache: disk0 read only, the scratch
+	 * disk (if the host attached one) written.
+	 */
+	disk_selftest();
+	disk_scratch_selftest();
+	disk_stats();
 
 	/*
 	 * The filesystem self-tests.  The order is load-bearing where noted.
@@ -470,6 +483,7 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 		mutex_stats();
 		bio_stats();
 		ata_irq_stats();
+		disk_stats();
 		kmem_stats();
 	}
 

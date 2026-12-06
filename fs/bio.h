@@ -45,7 +45,7 @@ void	bio_init(void);
 
 /*
  * Read `nsec' 512-byte sectors at `lba' from `drive' into `buf', through
- * the cache; same arguments as ata_kread.  Returns 0, or non-zero on a
+ * the cache; same arguments as disk_read.  Returns 0, or non-zero on a
  * device error (flattened to 1 when it came through the cache).
  */
 int	bio_read(unsigned drive, uint64_t lba, uint32_t nsec, void *buf);

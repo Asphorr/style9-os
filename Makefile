@@ -165,6 +165,7 @@ OBJS	= \
 	$(OBJDIR)/mouse_drv.o	\
 	$(OBJDIR)/uart_drv.o	\
 	$(OBJDIR)/pci.o		\
+	$(OBJDIR)/disk.o	\
 	$(OBJDIR)/ata_drv.o	\
 	$(OBJDIR)/rtc.o		\
 	$(OBJDIR)/dev_subsystem.o \
@@ -913,7 +914,7 @@ log: kernel.elf $(DISKIMG)
 
 # THE APFS WRITER, BUILT FOR THE HOST
 #
-# fs/apfs reaches outside itself for nine symbols and no assembler, so it
+# fs/apfs reaches outside itself for eight symbols and no assembler, so it
 # compiles and runs as an ordinary program against an image FILE -- see the
 # header of tools/hostapfs.c for what that buys and what it does not.  Built
 # with the host's own flags rather than CFLAGS: none of -ffreestanding,
@@ -947,7 +948,7 @@ hostcheck: $(HOSTAPFS)
 	apfsck -c $(DISKIMG) && printf 'hostcheck: apfsck is happy\n'
 
 # THE POWER FAILS ON PURPOSE.  hosttorn shares fs/apfs/apfs.c with hostapfs
-# but brings its own nine externs: its bio_write journals a pre-image of
+# but brings its own eight externs: its bio_write journals a pre-image of
 # every block before touching it and can kill the process mid-write, and its
 # bio_sync marks where a drive cache would stop being able to lose writes --
 # which is the instrument, not a debugging aid.  It does NOT link

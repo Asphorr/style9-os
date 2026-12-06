@@ -1,0 +1,92 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026 The Hobby OS Project
+.\" All rights reserved.
+.\"
+.Dd December 6, 2026
+.Dt DISK 9
+.Os style9-os
+.
+.Sh NAME
+.Nm disk_attach ,
+.Nm disk_read ,
+.Nm disk_write ,
+.Nm disk_sync ,
+.Nm disk_get
+.Nd block devices, between the drivers and the block cache
+.
+.Sh SYNOPSIS
+.In disk.h
+.Ft int
+.Fn disk_attach "struct disk *dk"
+.Ft int
+.Fn disk_read "unsigned int unit" "uint64_t lba" "uint32_t count" "void *buf"
+.Ft int
+.Fn disk_write "unsigned int unit" "uint64_t lba" "uint32_t count" "const void *buf"
+.Ft int
+.Fn disk_sync "unsigned int unit"
+.Ft "struct disk *"
+.Fn disk_get "unsigned int unit"
+.
+.Sh DESCRIPTION
+A block driver fills a
+.Vt struct disk
+\(em size in 512-byte sectors, the most it moves per call
+.Pq Va dk_max_sectors ,
+the buffer alignment its DMA engine needs
+.Pq Va dk_align ,
+and three operations \(em and calls
+.Fn disk_attach .
+The disk gets the next unit number and the name
+.Dq disk Ns Ar N ,
+a block service registered as
+.Dq dev/disk Ns Ar N
+that answers the
+.Dv DEV_OP_*
+protocol of
+.In dev_proto.h ,
+and a banner line saying where it is and what it can do.
+Units are numbered in attach order and never reused.
+.Pp
+.Fn disk_read
+and
+.Fn disk_write
+take any count and any buffer.
+A request past
+.Va dk_max_sectors
+is cut into calls of that size, and a buffer the driver cannot use where
+it is goes through a bounce buffer, one call's worth at a time.
+The driver sees only requests within its limits and inside the disk.
+Its operations may sleep; the caller holds no spinlock.
+.Pp
+A write that returned 0 may sit in the device's cache, in any order with
+other writes, until a
+.Fn disk_sync
+that began after it returns 0.
+A write through the block service syncs before it replies, and drops the
+disk's pages from the block cache, which it went around.
+.
+.Sh RETURN VALUES
+0, or a positive
+.Dv MACH_E_* :
+.Bl -tag -width MACH_E_TIMEOUT
+.It Dv MACH_E_DEAD
+no such disk, or its device is gone
+.It Dv MACH_E_INVAL
+outside the disk, or the device refused
+.It Dv MACH_E_TIMEOUT
+the device stopped answering
+.It Dv MACH_E_NOMEM
+no memory for a bounce buffer
+.It Dv MACH_E_NOSPACE
+.Fn disk_attach
+past
+.Dv DISK_MAX
+.El
+.
+.Sh SEE ALSO
+.Xr pci 9
+.
+.Sh HISTORY
+First appeared in style9-os in December 2026, when a second block driver
+(AHCI) joined ATA and the block service moved out of the ATA driver.

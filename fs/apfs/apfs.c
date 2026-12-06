@@ -9,8 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "ata_drv.h"
 #include "bio.h"
+#include "disk.h"
 #include "apfs.h"
 #include "apfs_priv.h"
 #include "kmem.h"
@@ -430,12 +430,11 @@ block_autopsy(uint64_t bno, const void *got)
 	g   = (const uint8_t *)got;
 	sum = fs_apfs_fletcher64(g + 8, APFS_BLOCK_SIZE - 8);
 	kprintf("apfs-autopsy: block %llu -- stored cksum %llx, computed %llx; "
-	    "the bytes claim oid %llu xid %llu type %x; %u channel overlap(s), "
-	    "%u lost interrupt(s) so far\n",
+	    "the bytes claim oid %llu xid %llu type %x\n",
 	    (unsigned long long)bno, (unsigned long long)o->o_cksum,
 	    (unsigned long long)sum, (unsigned long long)o->o_oid,
-	    (unsigned long long)o->o_xid, (unsigned)o->o_type,
-	    (unsigned)ata_overlaps(), (unsigned)ata_lost_intrs());
+	    (unsigned long long)o->o_xid, (unsigned)o->o_type);
+	disk_stats();
 	wlog_report(bno);
 
 	again = kmalloc(APFS_BLOCK_SIZE);
@@ -447,7 +446,7 @@ block_autopsy(uint64_t bno, const void *got)
 
 	rv_cache = bio_read(0, bno * APFS_SECTORS_PER_BLOCK,
 	    APFS_SECTORS_PER_BLOCK, again);
-	rv_disk  = ata_kread(0, bno * APFS_SECTORS_PER_BLOCK,
+	rv_disk  = disk_read(0, bno * APFS_SECTORS_PER_BLOCK,
 	    APFS_SECTORS_PER_BLOCK, raw);
 
 	first_cache = APFS_BLOCK_SIZE;

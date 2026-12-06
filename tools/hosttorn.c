@@ -156,28 +156,19 @@ bio_read(unsigned drive, uint64_t lba, uint32_t nsec, void *buf)
 }
 
 /*
- * For the block autopsy, as in hostapfs: no driver on a host, so the
- * counters are zero and the direct device read is the same pread.
+ * For the block autopsy, as in hostapfs: no driver on a host, so there are
+ * no counters and the direct device read is the same pread.
  */
-uint32_t
-ata_lost_intrs(void)
+void
+disk_stats(void)
 {
-
-	return (0);
-}
-
-uint32_t
-ata_overlaps(void)
-{
-
-	return (0);
 }
 
 int
-ata_kread(unsigned drive_idx, uint64_t lba, uint32_t count, void *buf)
+disk_read(unsigned int unit, uint64_t lba, uint32_t count, void *buf)
 {
 
-	return (bio_read(drive_idx, lba, count, buf));
+	return (bio_read(unit, lba, count, buf));
 }
 
 /*

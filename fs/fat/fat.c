@@ -9,7 +9,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "ata_drv.h"
 #include "bio.h"
 #include "fat.h"
 #include "kmem.h"

@@ -109,31 +109,22 @@ bio_read(unsigned drive, uint64_t lba, uint32_t nsec, void *buf)
 }
 
 /*
- * For block_autopsy in apfs.c: on a checksum failure it asks the ATA driver
- * for its interrupt counters and a read straight off the device, to tell a
- * cache fault from a device fault.  Here the image is the device, so the
- * counters are zero, the direct read is the same pread, and an autopsy
- * reports a corrupt image.
+ * For block_autopsy in apfs.c: on a checksum failure it prints the disk
+ * layer's counters and reads straight off the device, to tell a cache fault
+ * from a device fault.  Here the image is the device, so there are no
+ * counters, the direct read is the same pread, and an autopsy reports a
+ * corrupt image.
  */
-uint32_t
-ata_lost_intrs(void)
+void
+disk_stats(void)
 {
-
-	return (0);
-}
-
-uint32_t
-ata_overlaps(void)
-{
-
-	return (0);
 }
 
 int
-ata_kread(unsigned drive_idx, uint64_t lba, uint32_t count, void *buf)
+disk_read(unsigned int unit, uint64_t lba, uint32_t count, void *buf)
 {
 
-	return (bio_read(drive_idx, lba, count, buf));
+	return (bio_read(unit, lba, count, buf));
 }
 
 int

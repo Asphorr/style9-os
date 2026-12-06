@@ -10,14 +10,13 @@
 #include <stdint.h>
 
 #include "ata_drv.h"
-#include "bio.h"
 #include "clock.h"
-#include "dev_proto.h"
-#include "dev_subsystem.h"
+#include "disk.h"
 #include "intr.h"
 #include "io.h"
 #include "kprintf.h"
 #include "panic.h"
+#include "pci.h"
 #include "pic.h"
 #include "port.h"
 #include "sched.h"
@@ -25,8 +24,6 @@
 #include "task.h"
 #include "thread.h"
 #include "tsc.h"
-
-extern struct port	*port_create_kernel_owned(uint8_t kind, void *arg);
 
 /*
  * ATA register offsets from the channel's I/O base (0x1F0 / 0x170).
@@ -152,6 +149,7 @@ struct ata_channel {
 };
 
 struct ata_drive {
+	struct disk		 d_disk;	/* (c) dk_softc is this      */
 	struct ata_channel	*d_ch;		/* (c) channel              */
 	bool			 d_slave;	/* (c) master vs slave      */
 	bool			 d_present;	/* (c)                       */
@@ -159,8 +157,13 @@ struct ata_drive {
 	uint32_t		 d_lba28_sectors;	/* (c) IDENTIFY w60-w61 */
 	uint64_t		 d_lba48_sectors;	/* (c) IDENTIFY w100-w103 */
 	char			 d_model[40];	/* (c) NUL-padded            */
-	char			 d_devname[8];	/* (c) "disk0" .. "disk3"   */
 };
+
+/*
+ * One PIO call moves at most this much: LBA28 counts to 256, and every
+ * sector is its own interrupt anyway.
+ */
+#define	ATA_MAX_SECTORS		256
 
 static struct ata_channel	channels[2] = {
 	{ SPINLOCK_INIT("ata-ch0"), 0x1F0, 0x3F6, 14, false, NULL, 0, 0, 0, 0,
@@ -170,19 +173,19 @@ static struct ata_channel	channels[2] = {
 };
 
 static struct ata_drive		drives[ATA_NDRIVES_MAX];
+static bool			ata_probed;
 
-static int	ata_dispatch_for_drive(struct ata_drive *d,
-		    const struct mach_msg_header *req,
-		    struct port_space *from);
+static int	ata_disk_read(struct disk *, uint64_t lba, uint32_t count,
+		    void *buf);
+static int	ata_disk_write(struct disk *, uint64_t lba, uint32_t count,
+		    const void *buf);
+static int	ata_disk_sync(struct disk *);
 
-/*
- * Per-drive dispatcher trampolines, each bound to one drive index.
- * Non-static so PORT_SPECIAL_SERVICE can hold one in p_special_arg.
- */
-int	ata_dispatch_disk0(const struct mach_msg_header *, struct port_space *);
-int	ata_dispatch_disk1(const struct mach_msg_header *, struct port_space *);
-int	ata_dispatch_disk2(const struct mach_msg_header *, struct port_space *);
-int	ata_dispatch_disk3(const struct mach_msg_header *, struct port_space *);
+static const struct disk_ops	ata_disk_ops = {
+	.dko_read  = ata_disk_read,
+	.dko_write = ata_disk_write,
+	.dko_sync  = ata_disk_sync,
+};
 
 static bool	ata_identify(struct ata_drive *d);
 static int	ata_read(struct ata_drive *d, uint64_t lba, uint32_t count,
@@ -209,11 +212,15 @@ void
 ata_drv_init(void)
 {
 	struct ata_drive	*d;
-	struct port		*ctl;
 	size_t			 ci;
+	size_t			 i;
 	size_t			 ndrives;
-	int			 rv;
+	size_t			 slv;
 
+	/* Once: the PCI attach and the no-PCI fallback both lead here. */
+	if (ata_probed)
+		return;
+	ata_probed = true;
 	ndrives = 0;
 
 	for (ci = 0; ci < 2; ci++) {
@@ -238,8 +245,7 @@ ata_drv_init(void)
 		outb(channels[ci].ch_ctrl_base + ATA_CTL_DEV_CONTROL, 0);
 		ata_400ns(&channels[ci]);
 
-		for (size_t slv = 0; slv < 2 && ndrives < ATA_NDRIVES_MAX;
-		    slv++) {
+		for (slv = 0; slv < 2 && ndrives < ATA_NDRIVES_MAX; slv++) {
 			d = &drives[ndrives];
 			d->d_ch     = &channels[ci];
 			d->d_slave  = (slv != 0);
@@ -249,40 +255,30 @@ ata_drv_init(void)
 				continue;
 
 			d->d_present = true;
-			d->d_devname[0] = 'd';
-			d->d_devname[1] = 'i';
-			d->d_devname[2] = 's';
-			d->d_devname[3] = 'k';
-			d->d_devname[4] = (char)('0' + ndrives);
-			d->d_devname[5] = '\0';
+			d->d_disk.dk_ops         = &ata_disk_ops;
+			d->d_disk.dk_softc       = d;
+			d->d_disk.dk_sectors     = d->d_lba48 ?
+			    d->d_lba48_sectors : (uint64_t)d->d_lba28_sectors;
+			d->d_disk.dk_max_sectors = ATA_MAX_SECTORS;
+			d->d_disk.dk_align       = 1;
+			d->d_disk.dk_flags       = d->d_lba48 ? DISK_F_LBA48 : 0;
+			d->d_disk.dk_queue       = 1;
+			for (i = 0; i < sizeof(d->d_model); i++)
+				d->d_disk.dk_model[i] = d->d_model[i];
+			d->d_disk.dk_model[sizeof(d->d_model)] = '\0';
+			d->d_disk.dk_where[0] = 'a';
+			d->d_disk.dk_where[1] = 't';
+			d->d_disk.dk_where[2] = 'a';
+			d->d_disk.dk_where[3] = (char)('0' + ci);
+			d->d_disk.dk_where[4] = ' ';
+			for (i = 0; i < 6; i++)
+				d->d_disk.dk_where[5 + i] = d->d_slave ?
+				    "slave"[i] : "master"[i];
+			d->d_disk.dk_where[11] = '\0';
 
-			kprintf("ata: %s = %s (LBA28=%u, LBA48=%llu, "
-			    "ext=%s)\n",
-			    d->d_devname, d->d_model,
-			    (unsigned)d->d_lba28_sectors,
-			    (unsigned long long)d->d_lba48_sectors,
-			    d->d_lba48 ? "yes" : "no");
-
-			/* Control port, via this drive index's trampoline. */
-			{
-				void *fn = NULL;
-				switch (ndrives) {
-				case 0: fn = (void *)(uintptr_t)ata_dispatch_disk0; break;
-				case 1: fn = (void *)(uintptr_t)ata_dispatch_disk1; break;
-				case 2: fn = (void *)(uintptr_t)ata_dispatch_disk2; break;
-				case 3: fn = (void *)(uintptr_t)ata_dispatch_disk3; break;
-				}
-				ctl = port_create_kernel_owned(
-				    PORT_SPECIAL_SERVICE, fn);
-				if (ctl == NULL)
-					panic("ata_drv_init: port_create");
-			}
-
-			rv = dev_register(d->d_devname, ctl);
-			if (rv != MACH_MSG_OK)
-				panic("ata_drv_init: dev_register %s (rv=%d)",
-				    d->d_devname, rv);
-
+			/* Not reused on failure: the disk layer may hold it. */
+			if (disk_attach(&d->d_disk) != 0)
+				d->d_present = false;
 			ndrives++;
 		}
 
@@ -306,191 +302,49 @@ ata_drv_init(void)
 }
 
 /*
- * p_special_arg holds only the dispatcher function, with no room for the
- * drive, so four trampolines bind one drive index each; init picks by
- * enumeration order.  The drive index cannot ride in the pointer's low
- * bits: the special-port intercept calls the pointer directly.
+ * An IDE function on PCI.  Only compatibility mode is driven: the channels
+ * at their ISA ports and IRQs 14/15, as the 8259 code above expects.  A
+ * native-mode channel (programming interface bit 0 or 2) has its ports in
+ * BARs and its interrupt on a PCI line, and is declined.
  */
-int
-ata_dispatch_disk0(const struct mach_msg_header *req, struct port_space *from)
+#define	ATA_PROGIF_NATIVE	0x05
+
+static int
+ata_pci_probe(struct pci_dev *d)
 {
-	return (ata_dispatch_for_drive(&drives[0], req, from));
-}
-int
-ata_dispatch_disk1(const struct mach_msg_header *req, struct port_space *from)
-{
-	return (ata_dispatch_for_drive(&drives[1], req, from));
-}
-int
-ata_dispatch_disk2(const struct mach_msg_header *req, struct port_space *from)
-{
-	return (ata_dispatch_for_drive(&drives[2], req, from));
-}
-int
-ata_dispatch_disk3(const struct mach_msg_header *req, struct port_space *from)
-{
-	return (ata_dispatch_for_drive(&drives[3], req, from));
+
+	if (d->pd_class != PCIC_STORAGE || d->pd_subclass != PCIS_STORAGE_IDE)
+		return (0);
+	return (10);
 }
 
 static int
-ata_dispatch_for_drive(struct ata_drive *d, const struct mach_msg_header *req,
-    struct port_space *from)
+ata_pci_attach(struct pci_dev *d)
 {
-	uint64_t	 lba;
-	uint32_t	 count;
-	int		 rv;
+	char	addr[8];
 
-	if (d == NULL || !d->d_present)
-		return (MACH_E_DEAD);
-
-	switch (req->msgh_id) {
-	case DEV_OP_INFO:
-		return (dev_reply_info(req, from,
-		    d->d_devname, DEV_KIND_BLOCK,
-		    DEV_F_READABLE | DEV_F_WRITABLE));
-
-	case DEV_OP_GEOM: {
-		uint8_t			 buf[sizeof(struct mach_msg_header) +
-					     sizeof(struct dev_geom_reply)];
-		struct mach_msg_header	*rhdr;
-		struct dev_geom_reply	*body;
-		size_t			 i;
-
-		rhdr = (struct mach_msg_header *)buf;
-		body = (struct dev_geom_reply *)
-		    (buf + sizeof(struct mach_msg_header));
-
-		body->dgr_rv            = MACH_MSG_OK;
-		body->dgr_sector_bytes  = ATA_SECTOR_BYTES;
-		body->dgr_total_sectors = d->d_lba48
-		    ? d->d_lba48_sectors
-		    : (uint64_t)d->d_lba28_sectors;
-		body->dgr_flags         = d->d_lba48 ? 1u : 0u;
-		body->dgr_pad           = 0;
-		for (i = 0; i < sizeof(body->dgr_model); i++)
-			body->dgr_model[i] = d->d_model[i];
-
-		rhdr->msgh_bits    = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
-		rhdr->msgh_size    = sizeof(buf);
-		rhdr->msgh_remote  = req->msgh_local;
-		rhdr->msgh_local   = MACH_PORT_NULL;
-		rhdr->msgh_voucher = 0;
-		rhdr->msgh_id      = req->msgh_id;
-		return (mach_msg_send(from, rhdr));
+	if ((d->pd_progif & ATA_PROGIF_NATIVE) != 0) {
+		kprintf("ata: %s is in native mode (progif 0x%02x) -- not "
+		    "driven\n", pci_dev_addr(d, addr), (unsigned)d->pd_progif);
+		return (PCI_E_NODEV);
 	}
-
-	case DEV_OP_READ_BLOCK: {
-		const struct dev_block_io_req	*irq;
-		uint8_t				 buf[sizeof(struct mach_msg_header) +
-						     sizeof(struct dev_block_read_reply)];
-		struct mach_msg_header		*rhdr;
-		struct dev_block_read_reply	*body;
-		const uint8_t			*payload;
-		size_t				 i;
-
-		if (req->msgh_size < sizeof(struct mach_msg_header) +
-		    sizeof(struct dev_block_io_req))
-			return (MACH_E_INVAL);
-		payload = (const uint8_t *)req +
-		    sizeof(struct mach_msg_header);
-		irq = (const struct dev_block_io_req *)payload;
-
-		lba   = irq->dbr_lba;
-		count = irq->dbr_count;
-		if (count == 0 || count > DEV_BLOCK_MAX_SECTORS)
-			return (MACH_E_INVAL);
-
-		rhdr = (struct mach_msg_header *)buf;
-		body = (struct dev_block_read_reply *)
-		    (buf + sizeof(struct mach_msg_header));
-
-		for (i = 0; i < sizeof(body->dbr_data); i++)
-			body->dbr_data[i] = 0;
-
-		rv = ata_read(d, lba, count, body->dbr_data);
-		body->dbr_rv    = rv;
-		body->dbr_count = (rv == MACH_MSG_OK) ? count : 0;
-
-		rhdr->msgh_bits    = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
-		rhdr->msgh_size    = sizeof(buf);
-		rhdr->msgh_remote  = req->msgh_local;
-		rhdr->msgh_local   = MACH_PORT_NULL;
-		rhdr->msgh_voucher = 0;
-		rhdr->msgh_id      = req->msgh_id;
-		return (mach_msg_send(from, rhdr));
-	}
-
-	case DEV_OP_WRITE_BLOCK: {
-		const struct dev_block_write_req	*wrq;
-		uint8_t					 buf[sizeof(struct mach_msg_header) +
-							     sizeof(struct dev_block_io_reply)];
-		struct mach_msg_header			*rhdr;
-		struct dev_block_io_reply		*body;
-		const uint8_t				*payload;
-
-		if (req->msgh_size < sizeof(struct mach_msg_header) +
-		    sizeof(struct dev_block_write_req))
-			return (MACH_E_INVAL);
-		payload = (const uint8_t *)req +
-		    sizeof(struct mach_msg_header);
-		wrq = (const struct dev_block_write_req *)payload;
-
-		lba   = wrq->dbw_lba;
-		count = wrq->dbw_count;
-		if (count == 0 || count > DEV_BLOCK_MAX_SECTORS)
-			return (MACH_E_INVAL);
-
-		rv = ata_write(d, lba, count, wrq->dbw_data, true);
-
-		/*
-		 * This write bypasses the block cache, which cannot tell which
-		 * pages it made stale; have it forget the whole drive.
-		 */
-		if (rv == MACH_MSG_OK)
-			bio_invalidate_drive((unsigned)(d - drives));
-
-		rhdr = (struct mach_msg_header *)buf;
-		body = (struct dev_block_io_reply *)
-		    (buf + sizeof(struct mach_msg_header));
-		body->dbr_rv      = rv;
-		body->dbr_sectors = (rv == MACH_MSG_OK) ? count : 0;
-
-		rhdr->msgh_bits    = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
-		rhdr->msgh_size    = sizeof(buf);
-		rhdr->msgh_remote  = req->msgh_local;
-		rhdr->msgh_local   = MACH_PORT_NULL;
-		rhdr->msgh_voucher = 0;
-		rhdr->msgh_id      = req->msgh_id;
-		return (mach_msg_send(from, rhdr));
-	}
-
-	case DEV_OP_SYNC: {
-		uint8_t				 buf[sizeof(struct mach_msg_header) +
-						     sizeof(struct dev_block_io_reply)];
-		struct mach_msg_header		*rhdr;
-		struct dev_block_io_reply	*body;
-
-		rv = ata_sync(d);
-
-		rhdr = (struct mach_msg_header *)buf;
-		body = (struct dev_block_io_reply *)
-		    (buf + sizeof(struct mach_msg_header));
-		body->dbr_rv      = rv;
-		body->dbr_sectors = 0;
-
-		rhdr->msgh_bits    = MACH_MSGH_BITS(MACH_MSG_TYPE_COPY_SEND, 0);
-		rhdr->msgh_size    = sizeof(buf);
-		rhdr->msgh_remote  = req->msgh_local;
-		rhdr->msgh_local   = MACH_PORT_NULL;
-		rhdr->msgh_voucher = 0;
-		rhdr->msgh_id      = req->msgh_id;
-		return (mach_msg_send(from, rhdr));
-	}
-
-	default:
-		return (MACH_E_INVAL);
-	}
+	(void)pci_command(d, PCIM_CMD_PORTEN, 0);
+	kprintf("ata: %s compatibility mode, channels at 0x1f0 and 0x170\n",
+	    pci_dev_addr(d, addr));
+	ata_drv_init();
+	return (0);
 }
+
+static const struct pci_driver	ata_pci_driver = {
+	.pdr_name   = "ata",
+	.pdr_probe  = ata_pci_probe,
+	.pdr_attach = ata_pci_attach,
+};
+PCI_DRIVER(ata_pci_driver);
+
+
+
+
 
 /* ---- IDENTIFY ------------------------------------------------------ */
 
@@ -697,7 +551,7 @@ ata_read(struct ata_drive *d, uint64_t lba, uint32_t count, void *buf)
 			er = inb(ch->ch_io_base + ATA_REG_ERROR);
 			kprintf("ata: %s read sector %llu failed: %s "
 			    "(sr=0x%02x er=0x%02x)\n",
-			    d->d_devname, (unsigned long long)(lba + s),
+			    d->d_disk.dk_name, (unsigned long long)(lba + s),
 			    ata_decode_err(er),
 			    (unsigned)sr, (unsigned)er);
 			ata_cmd_release(ch);
@@ -810,7 +664,7 @@ ata_write(struct ata_drive *d, uint64_t lba, uint32_t count, const void *buf,
 			er = inb(ch->ch_io_base + ATA_REG_ERROR);
 			kprintf("ata: %s write sector %llu failed: %s "
 			    "(sr=0x%02x er=0x%02x)\n",
-			    d->d_devname, (unsigned long long)(lba + s),
+			    d->d_disk.dk_name, (unsigned long long)(lba + s),
 			    ata_decode_err(er),
 			    (unsigned)sr, (unsigned)er);
 			ata_cmd_release(ch);
@@ -827,7 +681,7 @@ ata_write(struct ata_drive *d, uint64_t lba, uint32_t count, const void *buf,
 		if (ata_wait_ready(ch, 0, &sr) != 0) {
 			er = inb(ch->ch_io_base + ATA_REG_ERROR);
 			kprintf("ata: %s write at %llu failed at completion: "
-			    "%s\n", d->d_devname, (unsigned long long)lba,
+			    "%s\n", d->d_disk.dk_name, (unsigned long long)lba,
 			    ata_decode_err(er));
 			ata_cmd_release(ch);
 			spin_unlock(&ch->ch_lock);
@@ -855,7 +709,7 @@ ata_write(struct ata_drive *d, uint64_t lba, uint32_t count, const void *buf,
 	if (ata_wait_ready(ch, 0, &sr) != 0) {
 		er = inb(ch->ch_io_base + ATA_REG_ERROR);
 		kprintf("ata: %s flush after write failed: %s\n",
-		    d->d_devname, ata_decode_err(er));
+		    d->d_disk.dk_name, ata_decode_err(er));
 		ata_cmd_release(ch);
 		spin_unlock(&ch->ch_lock);
 		return (MACH_E_INVAL);
@@ -893,7 +747,7 @@ ata_sync(struct ata_drive *d)
 	if (ata_wait_ready(ch, 0, &sr) != 0) {
 		er = inb(ch->ch_io_base + ATA_REG_ERROR);
 		kprintf("ata: %s sync failed: %s\n",
-		    d->d_devname, ata_decode_err(er));
+		    d->d_disk.dk_name, ata_decode_err(er));
 		ata_cmd_release(ch);
 		spin_unlock(&ch->ch_lock);
 		return (MACH_E_INVAL);
@@ -904,36 +758,27 @@ ata_sync(struct ata_drive *d)
 	return (MACH_MSG_OK);
 }
 
-/*
- * Kernel-facing block I/O: the in-kernel filesystems reach the PIO path
- * here rather than by messaging their own disk service.  Checks the drive
- * index; ata_read/ata_write check the LBA range.
- */
-int
-ata_kread(unsigned drive_idx, uint64_t lba, uint32_t count, void *buf)
+/* The disk layer's operations (disk.h): range and count already checked. */
+static int
+ata_disk_read(struct disk *dk, uint64_t lba, uint32_t count, void *buf)
 {
 
-	if (drive_idx >= ATA_NDRIVES_MAX || !drives[drive_idx].d_present)
-		return (MACH_E_DEAD);
-	return (ata_read(&drives[drive_idx], lba, count, buf));
+	return (ata_read(dk->dk_softc, lba, count, buf));
 }
 
-int
-ata_kwrite(unsigned drive_idx, uint64_t lba, uint32_t count, const void *buf)
+static int
+ata_disk_write(struct disk *dk, uint64_t lba, uint32_t count,
+    const void *buf)
 {
 
-	if (drive_idx >= ATA_NDRIVES_MAX || !drives[drive_idx].d_present)
-		return (MACH_E_DEAD);
-	return (ata_write(&drives[drive_idx], lba, count, buf, false));
+	return (ata_write(dk->dk_softc, lba, count, buf, false));
 }
 
-int
-ata_ksync(unsigned drive_idx)
+static int
+ata_disk_sync(struct disk *dk)
 {
 
-	if (drive_idx >= ATA_NDRIVES_MAX || !drives[drive_idx].d_present)
-		return (MACH_E_DEAD);
-	return (ata_sync(&drives[drive_idx]));
+	return (ata_sync(dk->dk_softc));
 }
 
 /* ---- helpers ------------------------------------------------------- */
@@ -1282,26 +1127,13 @@ ata_decode_err(uint8_t er)
 	return ("unknown");
 }
 
-/* Diagnostic counters, summed or printed per channel (dev/ata_drv.h). */
-uint32_t
-ata_overlaps(void)
-{
-
-	return (channels[0].ch_n_overlap + channels[1].ch_n_overlap);
-}
-
-uint32_t
-ata_lost_intrs(void)
-{
-
-	return (channels[0].ch_n_lost + channels[1].ch_n_lost);
-}
-
 void
 ata_irq_stats(void)
 {
 	size_t	ci;
 
+	if (!ata_probed)
+		return;
 	for (ci = 0; ci < 2; ci++)
 		kprintf("ata: channel %u -- %u interrupts, %u blocking waits, "
 		    "%u wait(s) for the channel, %u interrupt(s) never came, "

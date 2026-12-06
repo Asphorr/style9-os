@@ -9,8 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "ata_drv.h"
 #include "bio.h"
+#include "disk.h"
 #include "kmem.h"
 #include "kprintf.h"
 #include "sched.h"
@@ -272,7 +272,7 @@ page_get(unsigned drive, uint64_t page, bool *retry)
 	hash_insert(bb);
 
 	spin_unlock(&bio_lock);
-	rv = ata_kread(drive, page * BIO_SECTORS_PER_PAGE,
+	rv = disk_read(drive, page * BIO_SECTORS_PER_PAGE,
 	    BIO_SECTORS_PER_PAGE, bb->bb_data);
 	spin_lock(&bio_lock);
 
@@ -306,7 +306,7 @@ bio_read(unsigned drive, uint64_t lba, uint32_t nsec, void *buf)
 	bool		 retry;
 
 	if (!bio_ready)				/* no cache: straight through */
-		return (ata_kread(drive, lba, nsec, buf));
+		return (disk_read(drive, lba, nsec, buf));
 	if (nsec == 0)
 		return (0);
 
@@ -356,10 +356,10 @@ bio_write(unsigned drive, uint64_t lba, uint32_t nsec, const void *buf)
 		return (0);
 
 	/*
-	 * The device first, with no lock held: ata_kwrite sleeps (see
+	 * The device first, with no lock held: the driver sleeps (see
 	 * page_get).
 	 */
-	rv = ata_kwrite(drive, lba, nsec, buf);
+	rv = disk_write(drive, lba, nsec, buf);
 	if (rv != 0)
 		return (rv);
 	if (!bio_ready)
@@ -401,7 +401,7 @@ bio_sync(unsigned drive)
 
 	/* Nothing to do in the cache, which holds no dirty pages. */
 	__atomic_fetch_add(&bio_n_sync, 1, __ATOMIC_RELAXED);
-	return (ata_ksync(drive));
+	return (disk_sync(drive));
 }
 
 /*

@@ -33,8 +33,13 @@ param(
     # extra vCPUs sit in the firmware's halt loop until the kernel starts them,
     # which costs the host nothing.
     [int]    $Smp          = 4,
+    # A second disk the kernel's write tests may destroy, made here if absent
+    # and marked in sector 0 (DISK_SCRATCH_MAGIC, dev/disk.h); the kernel
+    # writes no disk without that mark.
+    [string] $Scratch      = 'D:\style9\os\obj\scratch.img',
     [int]    $MonitorPort  = 0,
     [switch] $NoDisk,
+    [switch] $NoScratch,
     [switch] $KillExisting
 )
 
@@ -71,7 +76,22 @@ if (-not $NoDisk -and (Test-Path $Disk)) {
     # An APFS container keeps its anchor superblock in block 0 and the kernel
     # rewrites it at the end of every checkpoint, so under probing that write
     # is the one QEMU is most likely to refuse.
-    $qemuArgs += @('-drive', "file=$Disk,format=raw,if=ide")
+    $qemuArgs += @('-drive', "file=$Disk,format=raw,if=ide,index=0")
+}
+if (-not $NoDisk -and -not $NoScratch) {
+    if (-not (Test-Path $Scratch)) {
+        $magic = [System.Text.Encoding]::ASCII.GetBytes(
+            'style9 scratch disk: the kernel writes here')
+        $fs = [System.IO.File]::Create($Scratch)
+        try {
+            $fs.SetLength(16MB)
+            $fs.Write($magic, 0, $magic.Length)
+        } finally {
+            $fs.Close()
+        }
+    }
+    # index=1: the primary slave.
+    $qemuArgs += @('-drive', "file=$Scratch,format=raw,if=ide,index=1")
 }
 if ($MonitorPort -gt 0) {
     $qemuArgs += @('-monitor', "tcp:127.0.0.1:$MonitorPort,server,nowait")

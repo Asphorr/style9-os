@@ -16,7 +16,7 @@
 # happily as the success line does, so the one boot in this run that came up
 # with no disk sailed past the guard and was tallied at 56 PASS / 4 FAIL -- the
 # exact outcome the guard was written to make impossible.  It now matches the
-# line that names a drive, "ata: disk0 = ...", which no diskless boot prints.
+# line that names a drive, "disk0 at ...", which no diskless boot prints.
 #
 # A boot that loses the drive is a HOST symptom, not a kernel one: the same
 # "no drives detected" appears in logs from campaigns days apart that touched
@@ -143,7 +143,7 @@ while ($b -le $Boots) {
     if (-not $done) { Write-Host "[accept] boot ${b}: TIMED OUT before the boot went quiet" }
 
     $lines = Get-Content $log -ErrorAction SilentlyContinue
-    if (-not ($lines | Select-String -Pattern 'ata: disk0 =' -Quiet)) {
+    if (-not ($lines | Select-String -Pattern 'disk0 at ' -Quiet)) {
         if (-not $retried) {
             $retried = $true
             Write-Host "[accept] boot ${b}: no drive -- known host flake, retrying once"
