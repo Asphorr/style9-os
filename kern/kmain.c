@@ -39,6 +39,7 @@
 #include "mouse.h"
 #include "mouse_drv.h"
 #include "panic.h"
+#include "pci.h"
 #include "pic.h"
 #include "pmap.h"
 #include "pmm.h"
@@ -201,6 +202,12 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	mouse_init();
 	mouse_drv_init();
 	uart_drv_init();
+	/* Every PCI function found, then offered to the drivers. */
+	if (pci_init() != 0) {
+		pci_attach_all();
+		pci_print_all();
+		pci_selftest();
+	}
 	ata_drv_init();
 	bio_init();		/* before any filesystem reads a block */
 	fs_fat_init();

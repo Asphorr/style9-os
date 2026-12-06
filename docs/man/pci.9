@@ -1,0 +1,126 @@
+.\" SPDX-License-Identifier: BSD-2-Clause
+.\"
+.\" Copyright (c) 2026 The Hobby OS Project
+.\" All rights reserved.
+.\"
+.Dd December 6, 2026
+.Dt PCI 9
+.Os style9-os
+.
+.Sh NAME
+.Nm pci_init ,
+.Nm pci_attach_all ,
+.Nm pci_cfg_read32 ,
+.Nm pci_cfg_write32 ,
+.Nm pci_command ,
+.Nm pci_bar_map ,
+.Nm pci_find_cap ,
+.Nm pci_intr_establish ,
+.Nm PCI_DRIVER
+.Nd PCI and PCI Express functions and their drivers
+.
+.Sh SYNOPSIS
+.In pci.h
+.Ft size_t
+.Fn pci_init void
+.Ft void
+.Fn pci_attach_all void
+.Ft uint32_t
+.Fn pci_cfg_read32 "const struct pci_dev *d" "unsigned int off"
+.Ft void
+.Fn pci_cfg_write32 "const struct pci_dev *d" "unsigned int off" "uint32_t v"
+.Ft uint16_t
+.Fn pci_command "const struct pci_dev *d" "uint16_t set" "uint16_t clear"
+.Ft "volatile void *"
+.Fn pci_bar_map "const struct pci_dev *d" "unsigned int i"
+.Ft uint16_t
+.Fn pci_find_cap "const struct pci_dev *d" "uint8_t id"
+.Ft int
+.Fn pci_intr_establish "struct pci_dev *d" "int want" "void (*fn)(void *)" "void *arg"
+.Fn PCI_DRIVER "drv"
+.
+.Sh DESCRIPTION
+.Fn pci_init
+walks the hierarchy the firmware configured, from the root bus (or one
+root bus per function of a multi-function host bridge at 00:00), into
+every PCI-to-PCI bridge by its secondary bus number, and keeps a
+.Vt struct pci_dev
+per function: identity, class, the six BARs sized, the interrupt pin and
+line, and the offsets of the MSI, MSI-X, PCI Express and power
+management capabilities.
+Bus numbers, BAR addresses and bridge windows are taken as found; nothing
+is reassigned.
+.Pp
+Each function is reached through the configuration mechanism that covers
+its bus, for as long as it exists: ECAM, memory-mapped through
+.Fn pmap_mapdev
+where the ACPI MCFG table describes a region, and otherwise the port
+pair 0xCF8/0xCFC under a lock.
+The ports reach 256 bytes of a function, ECAM all 4096.
+Writes go at their own width, so the status register's
+write-one-to-clear bits are never written back by accident.
+.Pp
+.Fn pci_attach_all
+offers every function to every driver in the
+.Va set_pci_drivers
+linker set, which a driver joins with
+.Fn PCI_DRIVER .
+The probe with the highest score wins; its attach owns the function from
+then on and must leave it as it found it if it fails.
+.Pp
+.Fn pci_intr_establish
+routes the function's interrupt to
+.Fa fn ,
+which runs in interrupt context with
+.Fa arg .
+.Dv PCI_INTR_MSI
+binds a vector from the local APIC pool once and keeps it;
+.Dv PCI_INTR_INTX
+joins the handlers on the firmware's 8259 line, which is made
+level-triggered in the ELCR and unmasked;
+.Dv PCI_INTR_ANY
+takes MSI if the function offers it.
+The kind not chosen is turned off at the device first, so a function has
+at most one live; calling again switches.
+An INTx handler may be called for another function's interrupt on the
+same line and must say nothing it did not cause.
+.
+.Sh IMPLEMENTATION NOTES
+BARs are sized with the function's decode off and interrupts off: a
+function whose decode is off is invisible, and a handler printing to a
+VGA function at that moment would lose its text.
+Host bridges are not sized.
+.Pp
+MSI-X is recognised and reported, not set up.
+Segments other than 0, and root buses only ACPI namespace knows of, are
+not found.
+.
+.Sh RETURN VALUES
+.Fn pci_init
+returns the number of functions found, zero when there is no PCI.
+.Fn pci_intr_establish
+returns the kind set up, or
+.Dv PCI_INTR_NONE .
+.Fn pci_bar_map
+returns
+.Dv NULL
+for an absent BAR, a port BAR, or a full device window.
+.
+.Sh ERRORS
+A driver's attach returns 0 or one of
+.Bl -tag -width PCI_E_NOVEC
+.It Dv PCI_E_NODEV
+the function is not this driver's after all
+.It Dv PCI_E_NOMEM
+no memory for its state
+.It Dv PCI_E_NOVEC
+no interrupt could be had
+.It Dv PCI_E_IO
+the device did not answer as it should
+.El
+.
+.Sh SEE ALSO
+.Xr disk 9
+.
+.Sh HISTORY
+First appeared in style9-os in December 2026, with the AHCI driver.

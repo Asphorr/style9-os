@@ -40,6 +40,11 @@ SECTIONS
 
 	.rodata ALIGN(4K) : {
 		*(.rodata*)
+		/* Linker sets: arrays of pointers each file adds to (pci.h). */
+		. = ALIGN(8);
+		__start_set_pci_drivers = .;
+		KEEP(*(set_pci_drivers))
+		__stop_set_pci_drivers = .;
 	} : rodata
 
 	.data ALIGN(4K) : {

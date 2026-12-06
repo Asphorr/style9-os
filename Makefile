@@ -164,6 +164,7 @@ OBJS	= \
 	$(OBJDIR)/mouse.o	\
 	$(OBJDIR)/mouse_drv.o	\
 	$(OBJDIR)/uart_drv.o	\
+	$(OBJDIR)/pci.o		\
 	$(OBJDIR)/ata_drv.o	\
 	$(OBJDIR)/rtc.o		\
 	$(OBJDIR)/dev_subsystem.o \
