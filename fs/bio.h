@@ -18,8 +18,9 @@
  * starts at the root node every time), and every read is PIO.  This layer
  * caches fixed 4 KiB pages of a device, keyed by (drive, page), and serves
  * arbitrary sector runs from them, so 4 KiB-block and 512-byte-sector
- * readers share pages.  Replacement is LRU by access stamp over a fixed set
- * of buffers allocated at init: no heap use on the I/O path.
+ * readers share pages.  A hash finds a page, and replacement is LRU, both
+ * in constant time, over a fixed set of buffers allocated at init: no heap
+ * use on the I/O path.
  *
  * Writes go through bio_write, which writes the device and then makes the
  * cache agree.  bio_invalidate_drive is for writers that bypass this layer
@@ -32,11 +33,12 @@
 #define	BIO_SECTORS_PER_PAGE	(BIO_PAGE_BYTES / BIO_SECTOR_BYTES)
 
 /*
- * 256 KiB.  Measured: mounting both filesystems and walking the APFS
- * volume touches 82 distinct pages, and 256 buffers gave exactly the same
- * hits and disk reads as 64.
+ * 4 MiB.  Mounting and walking the volume touches 82 distinct pages, but
+ * a whole boot's workload -- the filesystem tests and the Apple programs
+ * -- evicted 7400 pages from 64 buffers.
  */
-#define	BIO_NBUFS		64
+#define	BIO_NBUFS		1024
+#define	BIO_NHASH		256		/* chains, a power of two */
 
 /* Allocate the buffers.  Call once, after kmem_init and before any read. */
 void	bio_init(void);
