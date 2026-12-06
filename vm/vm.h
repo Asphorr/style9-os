@@ -20,12 +20,13 @@
  * below it stays authoritative for the hardware page tables.
  *
  * vm_map_enter records a range, whose pages the caller installs with
- * pmap_enter; vm_map_find_space places a fresh range (OOL receive,
+ * pmap_enter; vm_map_enter_anywhere places a fresh range (OOL receive,
  * vm_allocate, mmap); vm_map_release_anon drops the owned frames at task
  * teardown, before pmap_destroy frees the page tables.
  *
  *	- Entries are a singly-linked list sorted by vme_start, with no
- *	  overlaps.  Lookup is O(N), and N is a handful per task.
+ *	  overlaps.  Lookup is O(N), N a few dozen per task, except that the
+ *	  entry the last lookup found is tried first: faults come in runs.
  *
  *	- Adjacent entries are allowed and are not coalesced.
  *
@@ -91,6 +92,7 @@ struct vm_map {
 	uint64_t		 vm_hi;		/* (c) valid range ceiling */
 	uint64_t		 vm_hint;	/* (m) next-search seed    */
 	struct vm_map_entry	*vm_head;	/* (m) sorted list head    */
+	struct vm_map_entry	*vm_hit;	/* (m) last lookup's entry */
 	size_t			 vm_count;	/* (m) live entry count    */
 };
 
@@ -134,12 +136,16 @@ size_t			 vm_map_remove(struct vm_map *,
 			    uint64_t va, uint64_t size);
 
 /*
- * Find a hole of `size` bytes (page-rounded) in [vm_lo, vm_hi), next-fit
- * from vm_hint and then once more from the floor.  Writes the start to
- * *va_out and returns true; nothing is reserved.
+ * vm_map_enter_backed at a hole of `size` bytes (page-rounded) in
+ * [vm_lo, vm_hi), next-fit from vm_hint and then once more from the
+ * floor, found and taken under one hold of vm_lock: two threads mapping
+ * at once get two holes.  Writes the start to *va_out; false if there is
+ * no hole or no memory.
  */
-bool			 vm_map_find_space(struct vm_map *,
-			    uint64_t size, uint64_t *va_out);
+bool			 vm_map_enter_anywhere(struct vm_map *,
+			    uint64_t size, uint8_t prot, uint8_t flags,
+			    struct vm_object *obj, uint64_t offset,
+			    uint64_t *va_out);
 
 /*
  * The entry covering `va`, or NULL in a hole.  Caller holds vm_lock, or

@@ -59,6 +59,8 @@ static uint64_t	vm_n_rel_whole;		/* released without cutting       */
 static uint64_t	vm_n_rel_cut;		/* released only because we can   */
 static uint64_t	vm_n_rel_refuse;	/* hole, stray, or not ours       */
 
+static void	vm_insert_locked(struct vm_map *map, struct vm_map_entry *ne);
+
 /* Free an entry and the reference it holds on its object. */
 static void
 entry_free(struct vm_map_entry *e)
@@ -94,6 +96,7 @@ vm_map_create(uint64_t lo, uint64_t hi)
 	map->vm_hi    = hi;
 	map->vm_hint  = lo;
 	map->vm_head  = NULL;
+	map->vm_hit   = NULL;
 	map->vm_count = 0;
 	return (map);
 }
@@ -248,6 +251,7 @@ vm_map_reset(struct vm_map *map)
 		e = next;
 	}
 	map->vm_head  = NULL;
+	map->vm_hit   = NULL;
 	map->vm_count = 0;
 	map->vm_hint  = map->vm_lo;
 }
@@ -486,17 +490,15 @@ vm_pages_install(struct vm_map *map, struct pmap *pm, const uint64_t *pas,
 		return (false);
 
 	span = (uint64_t)npages * VM_PAGE_SIZE;
-	if (!vm_map_find_space(map, span, &landing))
-		return (false);
 
 	/*
 	 * The entry says writable, the page tables read-only: a receiver
 	 * that only reads goes on sharing, one that writes faults and gets
 	 * its own page.
 	 */
-	if (!vm_map_enter(map, landing, span,
+	if (!vm_map_enter_anywhere(map, span,
 	    VM_PROT_READ | VM_PROT_WRITE | VM_PROT_USER,
-	    VME_F_ANON | VME_F_COW))
+	    VME_F_ANON | VME_F_COW, NULL, 0, &landing))
 		return (false);
 
 	for (i = 0; i < npages; i++) {
@@ -935,7 +937,7 @@ bool
 vm_map_enter_backed(struct vm_map *map, uint64_t va, uint64_t size,
     uint8_t prot, uint8_t flags, struct vm_object *obj, uint64_t offset)
 {
-	struct vm_map_entry	*ne, *cur, *prev;
+	struct vm_map_entry	*ne;
 	uint64_t		 end;
 
 	if (map == NULL || size == 0)
@@ -967,11 +969,21 @@ vm_map_enter_backed(struct vm_map *map, uint64_t va, uint64_t size,
 		kfree(ne);
 		return (false);
 	}
+	vm_insert_locked(map, ne);
+	spin_unlock(&map->vm_lock);
+	return (true);
+}
 
-	/* Insert sorted by start; prev == NULL means a new head. */
+/* Caller holds vm_lock.  Link `ne`, whose range is free, in order. */
+static void
+vm_insert_locked(struct vm_map *map, struct vm_map_entry *ne)
+{
+	struct vm_map_entry	*cur, *prev;
+
+	/* Sorted by start; prev == NULL means a new head. */
 	prev = NULL;
 	cur  = map->vm_head;
-	while (cur != NULL && cur->vme_start < va) {
+	while (cur != NULL && cur->vme_start < ne->vme_start) {
 		prev = cur;
 		cur  = cur->vme_next;
 	}
@@ -981,8 +993,6 @@ vm_map_enter_backed(struct vm_map *map, uint64_t va, uint64_t size,
 	else
 		prev->vme_next = ne;
 	map->vm_count++;
-	spin_unlock(&map->vm_lock);
-	return (true);
 }
 
 /*
@@ -1078,6 +1088,8 @@ vm_map_remove(struct vm_map *map, uint64_t va, uint64_t size)
 			*pp = cur->vme_next;
 			cur->vme_next = gone;
 			gone = cur;
+			if (map->vm_hit == cur)
+				map->vm_hit = NULL;
 			map->vm_count--;
 			n++;
 			continue;
@@ -1113,13 +1125,21 @@ vm_hole_locked(struct vm_map *map, uint64_t size, uint64_t from)
 }
 
 bool
-vm_map_find_space(struct vm_map *map, uint64_t size, uint64_t *va_out)
+vm_map_enter_anywhere(struct vm_map *map, uint64_t size, uint8_t prot,
+    uint8_t flags, struct vm_object *obj, uint64_t offset, uint64_t *va_out)
 {
-	uint64_t	va;
+	struct vm_map_entry	*ne;
+	uint64_t		 va;
 
 	if (map == NULL || size == 0 || va_out == NULL)
 		return (false);
 	size = VM_ALIGN_UP(size);
+	if (size == 0)
+		return (false);
+
+	ne = kmalloc(sizeof(*ne));
+	if (ne == NULL)
+		return (false);
 
 	spin_lock(&map->vm_lock);
 	va = vm_hole_locked(map, size, map->vm_hint);
@@ -1132,11 +1152,20 @@ vm_map_find_space(struct vm_map *map, uint64_t size, uint64_t *va_out)
 		va = vm_hole_locked(map, size, map->vm_lo);
 	if (va == 0) {
 		spin_unlock(&map->vm_lock);
+		kfree(ne);
 		return (false);
 	}
-	*va_out = va;
+	ne->vme_start  = va;
+	ne->vme_end    = va + size;
+	ne->vme_offset = offset;
+	ne->vme_object = obj;
+	ne->vme_prot   = prot;
+	ne->vme_flags  = flags;
+	ne->vme_pad    = 0;
+	vm_insert_locked(map, ne);
 	map->vm_hint = va + size;
 	spin_unlock(&map->vm_lock);
+	*va_out = va;
 	return (true);
 }
 
@@ -1148,11 +1177,16 @@ vm_map_lookup(struct vm_map *map, uint64_t va)
 	if (map == NULL)
 		return (NULL);
 
+	e = map->vm_hit;
+	if (e != NULL && e->vme_start <= va && va < e->vme_end)
+		return (e);
 	for (e = map->vm_head; e != NULL; e = e->vme_next) {
 		if (e->vme_start > va)
 			return (NULL);
-		if (e->vme_end > va)
+		if (e->vme_end > va) {
+			map->vm_hit = e;
 			return (e);
+		}
 	}
 	return (NULL);
 }

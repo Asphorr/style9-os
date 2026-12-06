@@ -840,7 +840,9 @@ syscall_vm_allocate(struct task *t, uint64_t size, uint32_t prot,
 	pmap_flags = prot | VM_PROT_USER;
 	pages      = (size_t)(size >> 12);
 
-	if (!vm_map_find_space(t->t_map, size, &va))
+	/* The range first: from here it is ours, whoever else maps. */
+	if (!vm_map_enter_anywhere(t->t_map, size, (uint8_t)pmap_flags,
+	    VME_F_ANON, NULL, 0, &va))
 		return (SYS_E_NOMEM);
 
 	for (i = 0; i < pages; i++) {
@@ -857,10 +859,6 @@ syscall_vm_allocate(struct task *t, uint64_t size, uint32_t prot,
 		}
 	}
 
-	if (!vm_map_enter(t->t_map, va, size,
-	    (uint8_t)pmap_flags, VME_F_ANON))
-		goto unwind;
-
 	*va_out = va;
 	return (0);
 
@@ -872,6 +870,7 @@ unwind:
 		if (pa != PA_INVALID)
 			pmm_free_page(pa);
 	}
+	(void)vm_map_remove(t->t_map, va, size);
 	return (SYS_E_NOMEM);
 }
 

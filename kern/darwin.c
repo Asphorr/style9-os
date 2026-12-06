@@ -4864,16 +4864,12 @@ darwin_unix(struct syscall_frame *f, uint32_t nr)
 				return (darwin_err(f, DARWIN_ENOMEM));
 		}
 
-		if (!vm_map_find_space(t->t_map, size, &va)) {
-			vm_object_deref(obj);
-			return (darwin_err(f, DARWIN_ENOMEM));
-		}
 		/*
 		 * Lazy: no frames or page tables until first touch, unlike
 		 * vm_allocate, so mapping a 4 MiB file costs one kmalloc.
 		 */
-		if (!vm_map_enter_backed(t->t_map, va, size, prot,
-		    VME_F_ANON | VME_F_LAZY, obj, off)) {
+		if (!vm_map_enter_anywhere(t->t_map, size, prot,
+		    VME_F_ANON | VME_F_LAZY, obj, off, &va)) {
 			vm_object_deref(obj);
 			return (darwin_err(f, DARWIN_ENOMEM));
 		}

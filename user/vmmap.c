@@ -18,9 +18,9 @@
 /*
  * Coarse region label from the layout the loader and launcher build:
  * image text at the bottom of the user window, a single-page stack, and
- * vm_allocate memory in vm_map_find_space holes.  vm_map entries carry no
- * section tag, so the labels are guesses.  The hints copy USER_CODE_VA and
- * USER_STACK_VA from arch/amd64/usermode.h.
+ * vm_allocate memory in the holes vm_map_enter_anywhere finds.  vm_map
+ * entries carry no section tag, so the labels are guesses.  The hints copy
+ * USER_CODE_VA and USER_STACK_VA from arch/amd64/usermode.h.
  */
 #define	USER_VA_LO_HINT		0x40000000ULL
 #define	USER_STACK_VA_HINT	0x40FFF000ULL
