@@ -203,6 +203,10 @@ extern uint8_t	_binary_randprobe_macho_end[];
 extern uint8_t	_binary_forkprobe_macho_start[];
 extern uint8_t	_binary_forkprobe_macho_end[];
 
+/* heapprobe: probes libSystem's malloc. */
+extern uint8_t	_binary_heapprobe_macho_start[];
+extern uint8_t	_binary_heapprobe_macho_end[];
+
 /*
  * ttyprobe: probes the terminal: a raw setting reaches the kernel and
  * reads back, a file and a pipe answer ENOTTY, the window size is the
@@ -408,6 +412,8 @@ progreg_init(void)
 	    _binary_randprobe_macho_start, _binary_randprobe_macho_end);
 	register_one("forkprobe",
 	    _binary_forkprobe_macho_start, _binary_forkprobe_macho_end);
+	register_one("heapprobe",
+	    _binary_heapprobe_macho_start, _binary_heapprobe_macho_end);
 	register_one("ttyprobe",
 	    _binary_ttyprobe_macho_start, _binary_ttyprobe_macho_end);
 	register_one("gstty",

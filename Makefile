@@ -213,6 +213,7 @@ OBJS	= \
 	$(OBJDIR)/cpuprobe_macho.o \
 	$(OBJDIR)/randprobe_macho.o \
 	$(OBJDIR)/forkprobe_macho.o \
+	$(OBJDIR)/heapprobe_macho.o \
 	$(OBJDIR)/ttyprobe_macho.o \
 	$(OBJDIR)/gstty_macho.o \
 	$(OBJDIR)/gmkdir_macho.o \
@@ -582,6 +583,14 @@ $(OBJDIR)/forkprobe.dwn.o: $(USER_DIR)/forkprobe.c | $(OBJDIR)
 	$(DARWIN_CC) $(DARWIN_CFLAGS) -c $< -o $@
 
 $(OBJDIR)/forkprobe.macho: $(OBJDIR)/forkprobe.dwn.o $(OBJDIR)/libSystem.B.dylib
+	$(DARWIN_LD) $(DARWIN_LDF) -o $@ $< -L$(OBJDIR) -lSystem.B -e _entry \
+	    -pagezero_size $(DYLDHELLO_BASE)
+
+# heapprobe (malloc probe): the same shape, for libSystem's malloc.
+$(OBJDIR)/heapprobe.dwn.o: $(USER_DIR)/heapprobe.c | $(OBJDIR)
+	$(DARWIN_CC) $(DARWIN_CFLAGS) -c $< -o $@
+
+$(OBJDIR)/heapprobe.macho: $(OBJDIR)/heapprobe.dwn.o $(OBJDIR)/libSystem.B.dylib
 	$(DARWIN_LD) $(DARWIN_LDF) -o $@ $< -L$(OBJDIR) -lSystem.B -e _entry \
 	    -pagezero_size $(DYLDHELLO_BASE)
 

@@ -2022,6 +2022,24 @@ demo_darwin_spawn(void)
 		printf("  forkprobe retired after %d turns\n", i);
 	}
 
+	/* heapprobe: libSystem's malloc. */
+	{
+		mach_port_name_t	hprobe_tp;
+
+		hprobe_tp = MACH_PORT_NULL;
+		printf("  >>> spawning heapprobe -- malloc, free, realloc "
+		    "<<<\n");
+		child_id = spawn_args("heapprobe", 0, NULL, &hprobe_tp);
+		if (child_id < 0) {
+			printf("  spawn_args('heapprobe') failed (rv=%ld)\n",
+			    child_id);
+			return (96);
+		}
+		for (i = 0; i < 65536 && task_alive((uint64_t)child_id); i++)
+			(void)poll_turn();
+		printf("  heapprobe retired after %d turns\n", i);
+	}
+
 	/*
 	 * ttyprobe: terminal control.  We feed it one byte with no newline,
 	 * which a canonical terminal would hold forever; reading it proves

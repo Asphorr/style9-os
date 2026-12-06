@@ -268,20 +268,32 @@ memset_pattern16(void *b, const void *pat, size_t len)
 		d[i] = p[i & 15];
 }
 
-/* ---- malloc: a bump allocator over mmap'd chunks ------------------------ */
+/* ---- malloc: size classes over mmap'd arenas ---------------------------- */
 
 /*
- * malloc bumps a cursor through chunks from mmap(MAP_ANON), so pages cost
- * frames only once touched (a BSS heap would be allocated, zeroed and
- * copied on fork in full).
+ * A block up to SMALL_MAX bytes is of one of NCLASSES sizes: multiples of
+ * 16 to 256, then four steps to each doubling.  Blocks are cut from
+ * ARENA_BYTES arenas from mmap(MAP_ANON), so pages cost frames only once
+ * touched (a BSS heap would be allocated, zeroed and copied on fork in
+ * full), and a freed block goes on its class's list, handed out first
+ * next time.  A bigger block is a mapping of its own, which free unmaps.
+ * Nothing is coalesced: a class holds on to its peak.
  *
- * Each block has a 16-byte header holding its usable size, for realloc().
- * free() is a no-op: the hosted programs allocate near-monotonically.
- * Chunks are page-aligned and sizes round to 16, the alignment the SSE
- * string paths assume.  A request that does not fit abandons the rest of
- * the chunk and maps a new one.
+ * Every block has a 16-byte header: the usable size (malloc_size reads it
+ * at p - 16), the class or LARGE or ALIGNED, and a magic telling a live
+ * block from a free one, so a pointer malloc never returned, or one freed
+ * twice, stops the program as Apple's malloc does.  Sizes round to 16,
+ * the alignment the SSE string paths assume.
+ *
+ * Single-threaded, as the rest of this file: no lock.
  */
-#define	CHUNK_BYTES	(256u * 1024u)
+#define	ARENA_BYTES	(256u * 1024u)
+#define	SMALL_MAX	(32u * 1024u)
+#define	NCLASSES	44u			/* size_class(SMALL_MAX) + 1 */
+#define	CLASS_LARGE	0xFFFFu
+#define	CLASS_ALIGNED	0xFFFEu
+#define	MAGIC_LIVE	0x4D4C4956u		/* 'M' 'L' 'I' 'V' */
+#define	MAGIC_FREE	0x4D465245u		/* 'M' 'F' 'R' 'E' */
 
 /* <sys/mman.h>, which this file is the stand-in for. */
 #define	PROT_NONE	0x00
@@ -297,65 +309,226 @@ memset_pattern16(void *b, const void *pat, size_t len)
 /* Defined further down, next to errno; malloc is the first thing to need it. */
 void	*mmap(void *addr, size_t len, int prot, int flags, int fd, long off);
 int	 munmap(void *addr, size_t len);
+void	 abort(void);
 
-static unsigned char	*heap_base;	/* current chunk, NULL before the first */
-static size_t		 heap_size;
-static size_t		 heap_off;	/* bump cursor within it               */
+struct mhdr {
+	size_t		mh_size;	/* usable bytes */
+	uint16_t	mh_class;	/* size class, LARGE or ALIGNED */
+	uint16_t	mh_back;	/* ALIGNED: 16-byte steps to the block */
+	uint32_t	mh_magic;	/* MAGIC_LIVE or MAGIC_FREE */
+};
+
+/* A free block's first word, on its class's list. */
+struct mfree {
+	struct mfree	*mf_next;
+};
+
+static struct mfree	*class_free[NCLASSES];
+static unsigned char	*arena_cur;	/* NULL before the first arena */
+static size_t		 arena_left;	/* bytes not yet cut from it   */
+
+/* The class for `n' bytes, 0 < n <= SMALL_MAX. */
+static unsigned int
+size_class(size_t n)
+{
+	size_t		base;
+	unsigned int	lg;
+
+	if (n <= 256)
+		return ((unsigned int)((n + 15) / 16 - 1));
+	lg = 63u - (unsigned int)__builtin_clzll((unsigned long long)(n - 1));
+	base = (size_t)1 << lg;
+	return (16u + (lg - 8u) * 4u + (unsigned int)((n - 1 - base) /
+	    (base / 4)));
+}
+
+/* The usable bytes of class `c'. */
+static size_t
+class_bytes(unsigned int c)
+{
+	size_t	base;
+
+	if (c < 16)
+		return ((size_t)(c + 1) * 16);
+	base = (size_t)1 << (8 + (c - 16) / 4);
+	return (base + (size_t)((c - 16) % 4 + 1) * (base / 4));
+}
+
+static void
+malloc_fail(const char *what, const void *p)
+{
+	static const char	head[] = "malloc: *** error for object ";
+	static const char	hex[] = "0123456789abcdef";
+	char			buf[20];
+	size_t			v, i;
+
+	v = (size_t)p;
+	buf[0] = '0';
+	buf[1] = 'x';
+	for (i = 0; i < 16; i++)
+		buf[2 + i] = hex[(v >> (60 - 4 * i)) & 0xF];
+	buf[18] = ':';
+	buf[19] = ' ';
+	(void)write(2, head, sizeof(head) - 1);
+	(void)write(2, buf, sizeof(buf));
+	(void)write(2, what, strlen(what));
+	(void)write(2, "\n", 1);
+	abort();
+}
+
+/*
+ * A block of class `c' cut from the arena, a new arena mapped when this
+ * one is short.  What an old arena has left is cut into the biggest
+ * blocks that fit, onto their lists, rather than thrown away.
+ */
+static struct mhdr *
+arena_cut(unsigned int c)
+{
+	struct mhdr	*h;
+	struct mfree	*f;
+	unsigned char	*a;
+	size_t		 need;
+	unsigned int	 k;
+
+	need = 16 + class_bytes(c);
+	if (arena_cur == NULL || arena_left < need) {
+		while (arena_cur != NULL && arena_left >= 32) {
+			k = size_class(arena_left - 16 < SMALL_MAX ?
+			    arena_left - 16 : SMALL_MAX);
+			if (class_bytes(k) > arena_left - 16)
+				k--;
+			h = (struct mhdr *)(void *)arena_cur;
+			h->mh_size  = class_bytes(k);
+			h->mh_class = (uint16_t)k;
+			h->mh_back  = 0;
+			h->mh_magic = MAGIC_FREE;
+			f = (struct mfree *)(void *)(h + 1);
+			f->mf_next = class_free[k];
+			class_free[k] = f;
+			arena_cur  += 16 + class_bytes(k);
+			arena_left -= 16 + class_bytes(k);
+		}
+		a = mmap(NULL, ARENA_BYTES, PROT_READ | PROT_WRITE,
+		    MAP_ANON | MAP_PRIVATE, -1, 0);
+		if (a == MAP_FAILED)
+			return (NULL);
+		arena_cur  = a;
+		arena_left = ARENA_BYTES;
+	}
+	h = (struct mhdr *)(void *)arena_cur;
+	arena_cur  += need;
+	arena_left -= need;
+	h->mh_size  = class_bytes(c);
+	h->mh_class = (uint16_t)c;
+	h->mh_back  = 0;
+	return (h);
+}
 
 void *
 malloc(size_t n)
 {
-	unsigned char	*chunk;
-	size_t		 need;
-	size_t		 want;
-	size_t		 off;
+	struct mhdr	*h;
+	struct mfree	*f;
+	unsigned char	*m;
+	size_t		 len;
+	unsigned int	 c;
 
-	n = (n + 15u) & ~(size_t)15u;		/* 16-byte alignment */
 	if (n == 0)
-		n = 16;
-	need = n + 16u;				/* + a 16-byte size header */
-	if (need < n)
-		return (NULL);
-
-	if (heap_base == NULL || need > heap_size ||
-	    heap_off > heap_size - need) {
-		want = (need > CHUNK_BYTES) ?
-		    ((need + 0xFFFu) & ~(size_t)0xFFFu) : CHUNK_BYTES;
-		chunk = mmap(NULL, want, PROT_READ | PROT_WRITE,
-		    MAP_ANON | MAP_PRIVATE, -1, 0);
-		if (chunk == MAP_FAILED)
-			return (NULL);
-		heap_base = chunk;
-		heap_size = want;
-		heap_off  = 0;
+		n = 1;
+	if (n <= SMALL_MAX) {
+		c = size_class(n);
+		f = class_free[c];
+		if (f != NULL) {
+			h = (struct mhdr *)(void *)f - 1;
+			if (h->mh_magic != MAGIC_FREE || h->mh_class != c)
+				malloc_fail("free block modified after it "
+				    "was freed", f);
+			class_free[c] = f->mf_next;
+		} else {
+			h = arena_cut(c);
+			if (h == NULL)
+				return (NULL);
+		}
+		h->mh_magic = MAGIC_LIVE;
+		return (h + 1);
 	}
-	off = heap_off;
-	heap_off += need;
-	*(size_t *)(void *)&heap_base[off] = n;	/* usable size, for realloc */
-	return (&heap_base[off + 16]);
+
+	/* A mapping of its own, the header in its first 16 bytes. */
+	if (n > (size_t)-1 - 16 - 0xFFFu)
+		return (NULL);
+	len = (n + 16 + 0xFFFu) & ~(size_t)0xFFFu;
+	m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE,
+	    -1, 0);
+	if (m == MAP_FAILED)
+		return (NULL);
+	h = (struct mhdr *)(void *)m;
+	h->mh_size  = len - 16;
+	h->mh_class = CLASS_LARGE;
+	h->mh_back  = 0;
+	h->mh_magic = MAGIC_LIVE;
+	return (h + 1);
+}
+
+/* The live header of `p', or the program stops. */
+static struct mhdr *
+live_hdr(void *p, const char *what)
+{
+	struct mhdr	*h;
+
+	h = (struct mhdr *)p - 1;
+	if (((size_t)p & 15) != 0 || h->mh_magic != MAGIC_LIVE)
+		malloc_fail(h->mh_magic == MAGIC_FREE && ((size_t)p & 15) == 0 ?
+		    "pointer being freed was already freed" : what, p);
+	return (h);
 }
 
 void
 free(void *p)
 {
+	struct mhdr	*h;
+	struct mfree	*f;
 
-	(void)p;
+	if (p == NULL)
+		return;
+	h = live_hdr(p, "pointer being freed was not allocated");
+	if (h->mh_class == CLASS_ALIGNED) {
+		h->mh_magic = MAGIC_FREE;
+		free((unsigned char *)p - (size_t)h->mh_back * 16);
+		return;
+	}
+	if (h->mh_class == CLASS_LARGE) {
+		h->mh_magic = MAGIC_FREE;
+		(void)munmap(h, h->mh_size + 16);
+		return;
+	}
+	if (h->mh_class >= NCLASSES)
+		malloc_fail("pointer being freed was not allocated", p);
+	h->mh_magic = MAGIC_FREE;
+	f = p;
+	f->mf_next = class_free[h->mh_class];
+	class_free[h->mh_class] = f;
 }
 
 void *
 realloc(void *p, size_t n)
 {
-	size_t	 old;
-	void	*q;
+	struct mhdr	*h;
+	void		*q;
 
 	if (p == NULL)
 		return (malloc(n));
-	old = *(size_t *)(void *)((unsigned char *)p - 16);
+	h = live_hdr(p, "pointer being realloc'd was not allocated");
+	/* Room enough where it is (an aligned block always moves). */
+	if (h->mh_class != CLASS_ALIGNED && n <= h->mh_size &&
+	    (h->mh_class == CLASS_LARGE || n == 0 ||
+	    size_class(n) == h->mh_class))
+		return (p);
 	q = malloc(n);
 	if (q == NULL)
 		return (NULL);
-	(void)memcpy(q, p, old < n ? old : n);
-	return (q);			/* arena free is a no-op: old block leaks */
+	(void)memcpy(q, p, h->mh_size < n ? h->mh_size : n);
+	free(p);
+	return (q);
 }
 
 /*
@@ -370,15 +543,15 @@ getpagesize(void)
 }
 
 /*
- * posix_memalign: over-allocate and round up.  realloc() reads the size
- * from the 16 bytes in front of the pointer, so the header is re-stamped in
- * front of the aligned pointer.  Chunks are page-aligned and sizes round to
- * 16, so the gap is a multiple of 16 and the new header stays inside this
- * block.
+ * posix_memalign: over-allocate and round up.  Past 16 the aligned
+ * pointer gets a header of its own in front, CLASS_ALIGNED, with the way
+ * back to the block for free(); the gap is a multiple of 16, so it stays
+ * inside the block.
  */
 int
 posix_memalign(void **out, size_t align, size_t size)
 {
+	struct mhdr	*h;
 	unsigned char	*raw;
 	size_t		 addr;
 
@@ -389,13 +562,22 @@ posix_memalign(void **out, size_t align, size_t size)
 		*out = NULL;
 		return (0);
 	}
-	if (size > (size_t)-1 - align)
+	if (align <= 16) {
+		*out = malloc(size);
+		return (*out == NULL ? 12 : 0);		/* ENOMEM */
+	}
+	if (align > 0xFFFFu * 16 || size > (size_t)-1 - align)
 		return (12);				/* ENOMEM */
 	raw = malloc(size + align);
 	if (raw == NULL)
 		return (12);				/* ENOMEM */
-	addr = ((size_t)raw + align - 1u) & ~(align - 1u);
-	*(size_t *)(void *)(addr - 16) = size;
+	addr = ((size_t)raw + 16 + align - 1u) & ~(align - 1u);
+	h = (struct mhdr *)addr - 1;
+	h->mh_size  = ((struct mhdr *)(void *)raw - 1)->mh_size -
+	    (addr - (size_t)raw);
+	h->mh_class = CLASS_ALIGNED;
+	h->mh_back  = (uint16_t)((addr - (size_t)raw) / 16);
+	h->mh_magic = MAGIC_LIVE;
 	*out = (void *)addr;
 	return (0);
 }
