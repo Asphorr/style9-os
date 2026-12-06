@@ -74,6 +74,7 @@ typedef long long		int64_t;
 #define	SYS_E_FAULT		(-2)
 #define	SYS_E_INVAL		(-3)
 #define	SYS_E_NOMEM		(-4)
+#define	SYS_E_AGAIN		(-5)
 
 /* Raw `syscall' wrappers; return the kernel's %rax verbatim. */
 long	syscall0(long nr);

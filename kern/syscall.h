@@ -59,6 +59,7 @@
 #define	SYS_E_FAULT	(-2)
 #define	SYS_E_INVAL	(-3)
 #define	SYS_E_NOMEM	(-4)
+#define	SYS_E_AGAIN	(-5)	/* a table is full; try again later */
 
 /*
  * On-stack frame the entry asm hands to syscall_dispatch.  Field order

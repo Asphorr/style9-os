@@ -1759,7 +1759,7 @@ stress_intertask(unsigned int rounds)
 	cons0   = pmm0 - cached0;
 	inuse_k0 = port_space_inuse(kernel_space);
 
-	worker = task_create("worker");
+	worker = task_create("worker", NULL);
 	if (worker == NULL) {
 		kprintf("stress_intertask: task_create failed\n");
 		return (1);
@@ -3035,7 +3035,7 @@ stress_ool(unsigned int rounds)
 	cons0    = pmm0 - cached0;
 	inuse_k0 = port_space_inuse(kernel_space);
 
-	worker = task_create("ool_worker");
+	worker = task_create("ool_worker", NULL);
 	if (worker == NULL) {
 		kprintf("stress_ool: task_create failed\n");
 		return (1);

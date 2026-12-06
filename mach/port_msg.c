@@ -2310,7 +2310,7 @@ port_wait_selftest(void)
 	 *    retires the thread, and the recv loop's thread_wait_note lets
 	 *    thread_exit unlink it.
 	 */
-	victim_task = task_create("port-victim");
+	victim_task = task_create("port-victim", NULL);
 	if (victim_task == NULL) {
 		kprintf("port-wait: FAIL no task to kill\n");
 		goto drain;
@@ -2587,7 +2587,7 @@ port_send_selftest(void)
 	 *    message, its slot, its ref on the port.  Retired in the park,
 	 *    it would have kept them.
 	 */
-	victim_task = task_create("port-sender");
+	victim_task = task_create("port-sender", NULL);
 	if (victim_task == NULL) {
 		kprintf("port-send: FAIL no task to kill\n");
 		goto out;
@@ -2724,7 +2724,7 @@ port_destroyed_selftest(void)
 	uint8_t			 rights;
 
 	name = again = dead_notify = MACH_PORT_NULL;
-	client = task_create("pd-client");
+	client = task_create("pd-client", NULL);
 	notify = port_allocate(kernel_space,
 	    MACH_PORT_RIGHT_RECEIVE | MACH_PORT_RIGHT_SEND);
 	if (client == NULL || notify == MACH_PORT_NULL) {
@@ -2794,7 +2794,7 @@ port_destroyed_selftest(void)
 	 * 3. With its task.  A receive right in a task that goes away comes
 	 *    to the notify port, a message still in its queue.
 	 */
-	holder = task_create("pd-holder");
+	holder = task_create("pd-holder", NULL);
 	p = pd_port(cs, &name, &cname);
 	if (holder == NULL || p == NULL) {
 		kprintf("port-destroyed: FAIL no task to hold the port\n");

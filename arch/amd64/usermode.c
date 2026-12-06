@@ -77,7 +77,7 @@ usermode_run_first_blob(void)
 	struct task	*ut;
 	struct thread	*th;
 
-	ut = task_create("user-blob");
+	ut = task_create("user-blob", NULL);
 	if (ut == NULL)
 		panic("usermode_run_first_blob: task_create failed");
 	th = thread_create(ut, usermode_launcher, NULL, "user-blob");
@@ -127,14 +127,14 @@ arch_spawn_user(const char *name, const uint8_t *image, size_t image_size,
 	sa->sa_argc        = argv != NULL ? argc : 0;
 	sa->sa_argv        = argv;
 
-	ut = task_create(name);
+	ut = task_create(name, &rv);
 	if (ut == NULL) {
 		if (inject_port != NULL)
 			port_deref(inject_port, MACH_PORT_RIGHT_SEND);
 		if (argv != NULL)
 			kfree(argv);
 		kfree(sa);
-		return (SYS_E_NOSYS);
+		return (rv);
 	}
 
 	/*
@@ -800,6 +800,7 @@ arch_darwin_fork(struct syscall_frame *f)
 	struct thread		*th;
 	size_t			 si;
 	long			 pid;
+	int			 err;
 
 	parent = current_thread->th_task;
 
@@ -809,10 +810,10 @@ arch_darwin_fork(struct syscall_frame *f)
 	fa->fa_rip = f->sf_user_rip;
 	fa->fa_rsp = f->sf_user_rsp;
 
-	child = task_create(parent->t_name);
+	child = task_create(parent->t_name, &err);
 	if (child == NULL) {
 		kfree(fa);
-		return (SYS_E_NOMEM);
+		return (err);
 	}
 
 	/*

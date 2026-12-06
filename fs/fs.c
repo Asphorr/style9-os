@@ -3130,7 +3130,7 @@ fs_kill_selftest(void)
 	}
 	(void)fs_close(&h);
 
-	vt = task_create("fs-kill");
+	vt = task_create("fs-kill", NULL);
 	if (vt == NULL) {
 		kprintf("fs-kill: FAIL no task to kill\n");
 		return;

@@ -266,7 +266,7 @@ mutex_kill_selftest(void)
 
 	mutex_lock(&mk_inner);
 
-	vt = task_create("mutex-kill");
+	vt = task_create("mutex-kill", NULL);
 	if (vt == NULL) {
 		kprintf("mutex-kill: FAIL no task to kill\n");
 		mutex_unlock(&mk_inner);

@@ -4219,7 +4219,8 @@ darwin_unix(struct syscall_frame *f, uint32_t nr)
 		rv = arch_darwin_fork(f);
 		if (rv < 0) {
 			kprintf("darwin: UNIX fork() failed rv=%ld\n", rv);
-			return (darwin_err(f, DARWIN_ENOMEM));
+			return (darwin_err(f, rv == SYS_E_AGAIN ?
+			    DARWIN_EAGAIN : DARWIN_ENOMEM));
 		}
 		kprintf("darwin: UNIX fork() -> child %ld\n", rv);
 		return (darwin_ok(f, rv));

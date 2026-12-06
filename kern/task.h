@@ -134,6 +134,15 @@ struct task {
 	uint32_t		 t_refs;	/* (t) lifetime refs        */
 
 	/*
+	 * The live-task table (task.c), from task_create to the last deref:
+	 * the list of all tasks in the order they were listed, and a hash
+	 * chain by t_id.  (g)
+	 */
+	struct task		*t_all_next;
+	struct task		*t_all_prev;
+	struct task		*t_hash_next;
+
+	/*
 	 * CPU time in TSC cycles: of the threads that have left t_threads,
 	 * and of the children wait4 has reaped, their own reaped children's
 	 * included (getrusage's RUSAGE_CHILDREN).  (t)
@@ -255,7 +264,12 @@ struct task {
 extern struct task		*kernel_task;
 
 void			 task_subsystem_init(void);
-struct task		*task_create(const char *name);
+
+/*
+ * A new task with one ref, or NULL: *errp (if not NULL) says SYS_E_AGAIN
+ * when TASK_MAX tasks are live, SYS_E_NOMEM when memory ran out.
+ */
+struct task		*task_create(const char *name, int *errp);
 void			 task_ref(struct task *);
 void			 task_deref(struct task *);
 

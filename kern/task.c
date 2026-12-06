@@ -34,21 +34,36 @@
 
 struct task		*kernel_task;
 
+/*
+ * The live tasks, from task_create until task_deref drops the last ref:
+ * a list in the order they were listed, for the walks, and a hash on
+ * t_id, for the lookups.  At most TASK_MAX, so a fork loop meets EAGAIN
+ * where it would run the machine out of memory.
+ */
+#define	TASK_MAX	256
+#define	TASK_HASH	64			/* chains, a power of two */
+
 static struct spinlock	tasks_lock = SPINLOCK_INIT("tasks");
 static uint64_t		next_task_id;		/* (g) */
-static struct task	*tasks_head;		/* (g) unused; see task_list */
+static struct task	*tasks_head;		/* (g) oldest */
+static struct task	*tasks_tail;		/* (g) newest */
+static struct task	*task_hash[TASK_HASH];	/* (g) */
+static size_t		 task_count;		/* (g) */
+
+static bool		 task_list_insert(struct task *t);
+static void		 task_list_remove(struct task *t);
+static struct task	*task_find_locked(uint64_t id);
 
 void
 task_subsystem_init(void)
 {
 
 	next_task_id = 1;
-	tasks_head   = NULL;
 
 	if (kernel_space == NULL)
 		panic("task_subsystem_init: port subsystem not ready");
 
-	kernel_task = task_create("kernel");
+	kernel_task = task_create("kernel", NULL);
 	if (kernel_task == NULL)
 		panic("task_subsystem_init: kernel_task allocation failed");
 
@@ -85,10 +100,13 @@ task_subsystem_init(void)
 }
 
 struct task *
-task_create(const char *name)
+task_create(const char *name, int *errp)
 {
 	struct task	*t;
+	bool		 listed;
 
+	if (errp != NULL)
+		*errp = SYS_E_NOMEM;
 	t = kmalloc(sizeof(*t));
 	if (t == NULL)
 		return (NULL);
@@ -201,52 +219,84 @@ task_create(const char *name)
 		return (NULL);
 	}
 
-	/* Into the global task table (task_list, below). */
 	spin_lock(&tasks_lock);
-	{
-		extern void task__chain_insert(struct task *);
-		task__chain_insert(t);
-	}
+	listed = task_list_insert(t);
 	spin_unlock(&tasks_lock);
-
+	if (!listed) {
+		port_release_task_self(t);
+		pmap_destroy(t->t_pmap);
+		vm_map_destroy(t->t_map);
+		port_space_destroy(t->t_port_space);
+		kfree(t);
+		if (errp != NULL)
+			*errp = SYS_E_AGAIN;
+		return (NULL);
+	}
 	return (t);
 }
 
-/*
- * All live tasks: a static array rather than a link in struct task.
- * TASK_LIST_MAX is plenty, and task__chain_insert panics when it is not.
- */
-#define	TASK_LIST_MAX	64
-static struct task	*task_list[TASK_LIST_MAX];	/* (g) */
-static size_t		 task_list_count;		/* (g) */
-
-void
-task__chain_insert(struct task *t)
+static struct task **
+task_chain(uint64_t id)
 {
-	size_t	i;
 
-	for (i = 0; i < TASK_LIST_MAX; i++) {
-		if (task_list[i] == NULL) {
-			task_list[i] = t;
-			task_list_count++;
-			return;
-		}
-	}
-	panic("task__chain_insert: task_list full");
+	return (&task_hash[id & (TASK_HASH - 1)]);
 }
 
-static void
-task__chain_remove(struct task *t)
+/* Caller holds tasks_lock.  False, and nothing changed, at TASK_MAX. */
+static bool
+task_list_insert(struct task *t)
 {
-	size_t	i;
+	struct task	**chain;
 
-	for (i = 0; i < TASK_LIST_MAX; i++) {
-		if (task_list[i] == t) {
-			task_list[i] = NULL;
-			task_list_count--;
-			return;
+	if (task_count >= TASK_MAX)
+		return (false);
+	t->t_all_next = NULL;
+	t->t_all_prev = tasks_tail;
+	if (tasks_tail != NULL)
+		tasks_tail->t_all_next = t;
+	else
+		tasks_head = t;
+	tasks_tail = t;
+	chain = task_chain(t->t_id);
+	t->t_hash_next = *chain;
+	*chain = t;
+	task_count++;
+	return (true);
+}
+
+/* Caller holds tasks_lock. */
+static void
+task_list_remove(struct task *t)
+{
+	struct task	**pp;
+
+	for (pp = task_chain(t->t_id); *pp != NULL; pp = &(*pp)->t_hash_next) {
+		if (*pp == t) {
+			*pp = t->t_hash_next;
+			break;
 		}
 	}
+	if (t->t_all_prev != NULL)
+		t->t_all_prev->t_all_next = t->t_all_next;
+	else
+		tasks_head = t->t_all_next;
+	if (t->t_all_next != NULL)
+		t->t_all_next->t_all_prev = t->t_all_prev;
+	else
+		tasks_tail = t->t_all_prev;
+	task_count--;
+}
+
+/* Caller holds tasks_lock.  The listed task with this id, or NULL. */
+static struct task *
+task_find_locked(uint64_t id)
+{
+	struct task	*t;
+
+	for (t = *task_chain(id); t != NULL; t = t->t_hash_next)
+		if (t->t_id == id)
+			return (t);
+	return (NULL);
 }
 
 void
@@ -260,7 +310,7 @@ task_ref(struct task *t)
 }
 
 /*
- * A ref on `t', found in task_list under tasks_lock, unless it is dying.
+ * A ref on `t', found listed under tasks_lock, unless it is dying.
  * task_deref drops the last ref under t_lock and only then takes
  * tasks_lock to unlist the task, so a scan can meet a task at zero refs;
  * task_ref would assert, and a ref taken anyway would outlive the free.
@@ -298,7 +348,7 @@ task_deref(struct task *t)
 	KASSERT(t->t_nthreads == 0, "task_deref: threads still attached");
 
 	spin_lock(&tasks_lock);
-	task__chain_remove(t);
+	task_list_remove(t);
 	spin_unlock(&tasks_lock);
 
 	/*
@@ -721,20 +771,38 @@ task_self_dispatch(struct task *target, const struct mach_msg_header *req,
 	}
 }
 
+/* Caller holds tasks_lock.  The first task from `t' on it can ref. */
+static struct task *
+task_next_ref_listed(struct task *t)
+{
+
+	while (t != NULL && !task_ref_listed(t))
+		t = t->t_all_next;
+	return (t);
+}
+
+/*
+ * Each task is printed with the lock dropped and a ref held, which keeps
+ * it listed, so its t_all_next is still the way on.
+ */
 void
 task_list_print(void)
 {
-	size_t	i;
+	struct task	*t;
+	struct task	*next;
 
 	spin_lock(&tasks_lock);
-	kprintf("%zu tasks live:\n", task_list_count);
-	for (i = 0; i < TASK_LIST_MAX; i++) {
-		if (task_list[i] != NULL) {
-			struct task *t = task_list[i];
-			spin_unlock(&tasks_lock);
-			task_print(t);
-			spin_lock(&tasks_lock);
-		}
+	kprintf("%zu tasks live:\n", task_count);
+	t = task_next_ref_listed(tasks_head);
+	while (t != NULL) {
+		spin_unlock(&tasks_lock);
+		task_print(t);
+		spin_lock(&tasks_lock);
+		next = task_next_ref_listed(t->t_all_next);
+		spin_unlock(&tasks_lock);
+		task_deref(t);
+		spin_lock(&tasks_lock);
+		t = next;
 	}
 	spin_unlock(&tasks_lock);
 }
@@ -742,17 +810,16 @@ task_list_print(void)
 size_t
 task_snapshot(struct task **out, size_t max)
 {
-	size_t	i, n;
+	struct task	*t;
+	size_t		 n;
 
 	if (out == NULL || max == 0)
 		return (0);
 
 	n = 0;
 	spin_lock(&tasks_lock);
-	for (i = 0; i < TASK_LIST_MAX && n < max; i++) {
-		if (task_list[i] != NULL)
-			out[n++] = task_list[i];
-	}
+	for (t = tasks_head; t != NULL && n < max; t = t->t_all_next)
+		out[n++] = t;
 	spin_unlock(&tasks_lock);
 	return (n);
 }
@@ -760,16 +827,17 @@ task_snapshot(struct task **out, size_t max)
 size_t
 task_snapshot_ref(struct task **out, size_t max)
 {
-	size_t	i, n;
+	struct task	*t;
+	size_t		 n;
 
 	if (out == NULL || max == 0)
 		return (0);
 
 	n = 0;
 	spin_lock(&tasks_lock);
-	for (i = 0; i < TASK_LIST_MAX && n < max; i++) {
-		if (task_list[i] != NULL && task_ref_listed(task_list[i]))
-			out[n++] = task_list[i];
+	for (t = tasks_head; t != NULL && n < max; t = t->t_all_next) {
+		if (task_ref_listed(t))
+			out[n++] = t;
 	}
 	spin_unlock(&tasks_lock);
 	return (n);
@@ -785,23 +853,16 @@ task_snapshot_release(struct task **tasks, size_t n)
 }
 
 /*
- * task_is_alive: one scan of TASK_LIST_MAX slots under tasks_lock, no
- * ref taken -- a hint, stale once the lock drops (see task.h).
+ * task_is_alive: no ref taken -- a hint, stale once the lock drops (see
+ * task.h).
  */
 bool
 task_is_alive(uint64_t id)
 {
 	bool	alive;
-	size_t	i;
 
-	alive = false;
 	spin_lock(&tasks_lock);
-	for (i = 0; i < TASK_LIST_MAX; i++) {
-		if (task_list[i] != NULL && task_list[i]->t_id == id) {
-			alive = true;
-			break;
-		}
-	}
+	alive = task_find_locked(id) != NULL;
 	spin_unlock(&tasks_lock);
 	return (alive);
 }
@@ -814,19 +875,19 @@ task_is_alive(uint64_t id)
 int
 task_count_darwin_children(uint64_t ppid, uint64_t pid)
 {
-	size_t	i;
-	int	n;
+	struct task	*t;
+	int		 n;
 
 	n = 0;
 	spin_lock(&tasks_lock);
-	for (i = 0; i < TASK_LIST_MAX; i++) {
-		if (task_list[i] == NULL)
-			continue;
-		if (task_list[i]->t_darwin_ppid != ppid)
-			continue;
-		if (pid != 0 && task_list[i]->t_id != pid)
-			continue;
-		n++;
+	if (pid != 0) {
+		t = task_find_locked(pid);
+		if (t != NULL && t->t_darwin_ppid == ppid)
+			n = 1;
+	} else {
+		for (t = tasks_head; t != NULL; t = t->t_all_next)
+			if (t->t_darwin_ppid == ppid)
+				n++;
 	}
 	spin_unlock(&tasks_lock);
 	return (n);
@@ -845,27 +906,21 @@ struct port *
 task_self_port_for(uint64_t task_id)
 {
 	struct port	*p;
-	size_t		 i;
+	struct task	*t;
 
 	p = NULL;
 	spin_lock(&tasks_lock);
-	for (i = 0; i < TASK_LIST_MAX; i++) {
-		struct task	*t = task_list[i];
-
-		if (t != NULL && t->t_id == task_id) {
-			if (t != kernel_task && t->t_self_port != NULL) {
-				p = t->t_self_port;
-				port_ref(p, MACH_PORT_RIGHT_SEND);
-			}
-			break;
-		}
+	t = task_find_locked(task_id);
+	if (t != NULL && t != kernel_task && t->t_self_port != NULL) {
+		p = t->t_self_port;
+		port_ref(p, MACH_PORT_RIGHT_SEND);
 	}
 	spin_unlock(&tasks_lock);
 	return (p);
 }
 
 /*
- * task_lookup_ref: task_self_port_for's scan, taking the task's own ref
+ * task_lookup_ref: task_self_port_for's lookup, taking the task's own ref
  * under tasks_lock.  NULL for an unknown id -- e.g. a task-self port
  * whose task is gone -- or a task already at zero refs and on its way
  * out.  kernel_task is returned like any other; callers that must
@@ -878,17 +933,11 @@ struct task *
 task_lookup_ref(uint64_t id)
 {
 	struct task	*t;
-	size_t		 i;
 
-	t = NULL;
 	spin_lock(&tasks_lock);
-	for (i = 0; i < TASK_LIST_MAX; i++) {
-		if (task_list[i] != NULL && task_list[i]->t_id == id) {
-			if (task_ref_listed(task_list[i]))
-				t = task_list[i];
-			break;
-		}
-	}
+	t = task_find_locked(id);
+	if (t != NULL && !task_ref_listed(t))
+		t = NULL;
 	spin_unlock(&tasks_lock);
 	return (t);
 }
@@ -918,16 +967,9 @@ task_request_terminate(uint64_t task_id)
 {
 	struct task	*t;
 	struct thread	*th;
-	size_t		 i;
 
-	t = NULL;
 	spin_lock(&tasks_lock);
-	for (i = 0; i < TASK_LIST_MAX; i++) {
-		if (task_list[i] != NULL && task_list[i]->t_id == task_id) {
-			t = task_list[i];
-			break;
-		}
-	}
+	t = task_find_locked(task_id);
 	if (t == NULL || t == kernel_task || !task_ref_listed(t)) {
 		spin_unlock(&tasks_lock);
 		return;

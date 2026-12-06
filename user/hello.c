@@ -2004,6 +2004,24 @@ demo_darwin_spawn(void)
 		printf("  randprobe retired after %d turns\n", i);
 	}
 
+	/* forkprobe: fork to the task limit, and back. */
+	{
+		mach_port_name_t	fprobe_tp;
+
+		fprobe_tp = MACH_PORT_NULL;
+		printf("  >>> spawning forkprobe -- fork at the task limit "
+		    "<<<\n");
+		child_id = spawn_args("forkprobe", 0, NULL, &fprobe_tp);
+		if (child_id < 0) {
+			printf("  spawn_args('forkprobe') failed (rv=%ld)\n",
+			    child_id);
+			return (96);
+		}
+		for (i = 0; i < 65536 && task_alive((uint64_t)child_id); i++)
+			(void)poll_turn();
+		printf("  forkprobe retired after %d turns\n", i);
+	}
+
 	/*
 	 * ttyprobe: terminal control.  We feed it one byte with no newline,
 	 * which a canonical terminal would hold forever; reading it proves
