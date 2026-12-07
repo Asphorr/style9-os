@@ -116,6 +116,7 @@ OBJS	= \
 	$(OBJDIR)/acpi.o	\
 	$(OBJDIR)/aptramp.o	\
 	$(OBJDIR)/cpu.o		\
+	$(OBJDIR)/identcpu.o	\
 	$(OBJDIR)/mp.o		\
 	$(OBJDIR)/gdt.o		\
 	$(OBJDIR)/idt.o		\

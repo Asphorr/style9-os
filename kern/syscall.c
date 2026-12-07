@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "darwin.h"
+#include "gdt.h"
 #include "kmem.h"
 #include "kprintf.h"
 #include "msr.h"
@@ -21,14 +22,12 @@
 #include "progreg.h"
 #include "sched.h"
 #include "smap.h"
+#include "specialreg.h"
 #include "syscall.h"
 #include "task.h"
 #include "thread.h"
 #include "tty.h"
 #include "vm.h"
-
-#define	RFLAGS_IF	(1u << 9)
-#define	RFLAGS_DF	(1u << 10)
 
 extern void	syscall_entry(void);
 
@@ -104,8 +103,8 @@ syscall_init_cpu(void)
 
 	wrmsr(MSR_EFER, rdmsr(MSR_EFER) | EFER_SCE);
 
-	star  = ((uint64_t)0x08u) << 32;
-	star |= ((uint64_t)0x18u) << 48;
+	star  = (uint64_t)GDT_KCODE << 32;
+	star |= (uint64_t)GDT_UCODE32 << 48;
 	wrmsr(MSR_STAR, star);
 
 	wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)&syscall_entry);

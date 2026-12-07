@@ -10,6 +10,8 @@
 #include <stdint.h>
 
 #include "cpu.h"
+#include "cpufeature.h"
+#include "cpufunc.h"
 #include "gdt.h"
 #include "idt.h"
 #include "intr.h"
@@ -69,7 +71,7 @@ mp_wait_us(uint64_t us)
 
 	t0 = tsc_read();
 	while (tsc_to_us(tsc_read() - t0) < us)
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 }
 
 /*
@@ -198,7 +200,7 @@ mp_start_one(struct cpu *cp)
 			    (unsigned int)AP_ARRIVAL_WAIT_US);
 			return (false);
 		}
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 	}
 
 	return (true);
@@ -352,7 +354,7 @@ mp_release_aps(void)
 				    (unsigned int)AP_RELEASE_WAIT_US);
 				break;
 			}
-			__asm__ __volatile__ ("pause");
+			cpu_spinwait();
 		}
 		if (cp->cp_curthread != NULL)
 			joined++;
@@ -401,6 +403,9 @@ ap_entry(struct cpu *cp)
 	 */
 	idt_load();
 
+	/* Everything the kernel will use here, before it is used. */
+	cpu_identify_ap();
+
 	/*
 	 * The registers are already mapped (shared mapping), but the enable
 	 * bit, TPR and LVT entries are per-CPU state.
@@ -423,14 +428,11 @@ ap_entry(struct cpu *cp)
 	cpu_mark_online();
 
 	/*
-	 * Parked until mp_release_aps.  `sti; hlt' back to back: sti takes
-	 * effect only after the next instruction, so no interrupt can slip in
-	 * between and be slept through, and hlt with interrupts off would
-	 * never wake.  cli on the way out, so the flag is read and everything
-	 * after it runs with interrupts off.
+	 * Parked until mp_release_aps, interrupts on only inside the wait, so
+	 * the flag is read and everything after it runs with them off.
 	 */
 	while (__atomic_load_n(&cp->cp_release, __ATOMIC_ACQUIRE) == 0)
-		__asm__ __volatile__ ("sti; hlt; cli");
+		cpu_wait_interrupt();
 
 	/*
 	 * The per-CPU control registers and MSRs.  Before the scheduler: its

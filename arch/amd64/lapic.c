@@ -10,7 +10,8 @@
 #include <stdint.h>
 
 #include "cpu.h"
-#include "cpuid.h"
+#include "cpufeature.h"
+#include "cpufunc.h"
 #include "intr.h"
 #include "kprintf.h"
 #include "lapic.h"
@@ -174,7 +175,7 @@ lapic_icr_idle(void)
 	while ((lapic_read(LAPIC_ICR_LO) & ICR_DELIVERY_PENDING) != 0) {
 		if (tsc_to_us(tsc_read() - t0) > LAPIC_ICR_WAIT_US)
 			return (false);
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 	}
 	return (true);
 }
@@ -267,14 +268,9 @@ lapic_init(void)
 {
 	uint64_t	base;
 	uint64_t	pa;
-	uint32_t	eax;
-	uint32_t	ebx;
-	uint32_t	ecx;
-	uint32_t	edx;
 	uint32_t	ver;
 
-	cpuid_count(1, 0, &eax, &ebx, &ecx, &edx);
-	if ((edx & (1u << 9)) == 0) {
+	if (!cpu_has(CPUFEAT_APIC)) {
 		kprintf("lapic: this CPU reports no local APIC -- "
 		    "staying on the 8259 alone\n");
 		return (false);
@@ -417,7 +413,7 @@ lapic_timer_probe(void)
 
 	c0 = tsc_read();
 	while (tsc_to_us(tsc_read() - c0) < LAPIC_CAL_US)
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 	remaining = lapic_read(LAPIC_TIMER_CCR);
 	cal_us = tsc_to_us(tsc_read() - c0);
 
@@ -446,7 +442,7 @@ lapic_timer_probe(void)
 	c0 = tsc_read();
 	pit0 = pit_ticks();
 	while (tsc_to_us(tsc_read() - c0) < LAPIC_PROBE_US)
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 	probe_us = tsc_to_us(tsc_read() - c0);
 	pit0 = pit_ticks() - pit0;
 

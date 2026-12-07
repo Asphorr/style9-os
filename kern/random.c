@@ -23,7 +23,7 @@
 
 #include "clock.h"
 #include "cpu.h"
-#include "cpuid.h"
+#include "cpufeature.h"
 #include "kprintf.h"
 #include "panic.h"
 #include "random.h"
@@ -455,7 +455,6 @@ random_init(void)
 	uint64_t	t0;
 	uint64_t	w;
 	uint64_t	irqs;
-	uint32_t	eax, ebx, ecx, edx;
 	unsigned int	i;
 	unsigned int	j;
 	unsigned int	hw;
@@ -472,8 +471,7 @@ random_init(void)
 
 	/* The machine's own source, where it has one (not a Nehalem). */
 	hw = 0;
-	cpuid_count(1, 0, &eax, &ebx, &ecx, &edx);
-	if ((ecx & (1u << 30)) != 0) {
+	if (cpu_has(CPUFEAT_RDRAND)) {
 		for (i = 0; i < RANDOM_RDRAND_WORDS; i++) {
 			if (rdrand64(&w)) {
 				blake2s_update(&boot, &w, sizeof(w));

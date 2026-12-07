@@ -8,13 +8,15 @@
 #include <stdint.h>
 
 #include "cpu.h"
-#include "cpuid.h"
+#include "cpufeature.h"
+#include "cpufunc.h"
 #include "fpu.h"
 #include "kprintf.h"
 #include "msr.h"
 #include "panic.h"
 #include "sched.h"
 #include "smap.h"
+#include "specialreg.h"
 #include "syscall.h"
 #include "task.h"
 #include "thread.h"
@@ -39,20 +41,16 @@ static unsigned int	ncpu_online = 1;	/* (a) running kernel   */
 void
 cpu_bsp_init(void)
 {
-	uint32_t	eax;
-	uint32_t	ebx;
-	uint32_t	ecx;
-	uint32_t	edx;
 
 	wrmsr(MSR_GS_BASE, (uint64_t)(uintptr_t)&cpus[0]);
+	cpu_identify();
 
 	/*
 	 * The APIC id, from CPUID because that needs no mapped APIC; the
 	 * MADT walk recognises the running CPU by it.  lapic_init re-reads
 	 * it from the ID register and checks the two agree.
 	 */
-	cpuid_count(1, 0, &eax, &ebx, &ecx, &edx);
-	cpus[0].cp_lapic_id = CPUID_1_EBX_APICID(ebx);
+	cpus[0].cp_lapic_id = cpu_initial_apic_id();
 }
 
 /*
@@ -82,15 +80,12 @@ cpu_bsp_init(void)
 void
 cpu_state_init(void)
 {
-	uint64_t	cr0;
 
 	/*
 	 * CR0.WP: ring 0 obeys the read-only bit.  The trampoline sets only
 	 * what it must, so an AP arrives without it.
 	 */
-	__asm__ __volatile__ ("mov %%cr0, %0" : "=r" (cr0));
-	cr0 |= ((uint64_t)1 << 16);
-	__asm__ __volatile__ ("mov %0, %%cr0" : : "r" (cr0));
+	load_cr0(rcr0() | CR0_WP);
 
 	fpu_init_cpu();
 	smap_init_cpu();
@@ -118,6 +113,7 @@ cpu_print(void)
 
 	kprintf("cpu: boot cpu id=%u, per-cpu block at %p via gs base\n",
 	    cpu_id(), (void *)seen);
+	cpu_identify_print();
 }
 
 int

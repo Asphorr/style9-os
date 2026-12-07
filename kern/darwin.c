@@ -27,6 +27,7 @@
 #include "progreg.h"
 #include "random.h"
 #include "sched.h"
+#include "specialreg.h"
 #include "spinlock.h"
 #include "syscall.h"
 #include "task.h"
@@ -48,10 +49,9 @@
  *
  * The carry flag lives in the saved user RFLAGS (syscall_entry.S sysrets
  * with %r11 = sf_user_rflags), so every return goes through darwin_ok() or
- * darwin_err() and never inherits stale carry from user code.
+ * darwin_err() and never inherits stale carry from user code.  RFLAGS_CF
+ * is specialreg.h's.
  */
-
-#define	RFLAGS_CF	(1u << 0)
 
 /*
  * The synthetic /bin: where darwin_bin_lookup (below) presents the program

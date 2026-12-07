@@ -16,7 +16,8 @@
  *	cr0.PE = 1, cr0.PG = 0, cr4.PAE = 0
  *
  * We:
- *   1.  Stash eax / ebx in .data so we can clobber GPRs freely.
+ *   1.  Stash eax / ebx in .data so we can clobber GPRs freely, and
+ *	 refuse, with a message, a CPU without long mode or NX.
  *   2.  Build a 3-level page-table tree (PML4 -> PDPT -> PD) that
  *	 identity-maps the low 1 GiB via 2 MiB huge pages.
  *   3.  Enable CR4.PAE, set IA32_EFER.LME and NXE, enable CR0.PG and
@@ -26,6 +27,9 @@
  *   5.  In 64-bit: reload data segs, set up the stack, pass the stashed
  *	 values to kmain in rdi/rsi.  Halt forever if it returns.
  */
+
+#include "msr.h"
+#include "specialreg.h"
 
 /*
  * Boot headers.
@@ -108,6 +112,9 @@ mb_magic_saved:
 mb_info_saved:
 	.long	0
 
+boot_no_lm_msg:
+	.asciz	"style9: this processor has no long mode or no NX -- halted"
+
 /* ---------------------------------------------------------------------- *
  * 32-bit entry (PVH or multiboot2).					  *
  * ---------------------------------------------------------------------- */
@@ -123,6 +130,23 @@ _start:
 
 	/* Provisional stack so the next routines may push if they wish. */
 	movl	$boot_stack_top, %esp
+	cld
+
+	/*
+	 * Long mode and NX, or stop here and say so: the EFER write below
+	 * faults without them, and with no IDT yet a fault is a silent reset.
+	 * CPUID clobbers %ebx, already stashed.
+	 */
+	movl	$0x80000000, %eax
+	cpuid
+	cmpl	$0x80000001, %eax
+	jb	no_long_mode
+	movl	$0x80000001, %eax
+	cpuid
+	testl	$(1 << 29), %edx		/* CPUID.80000001H:EDX.LM */
+	jz	no_long_mode
+	testl	$(1 << 20), %edx		/* CPUID.80000001H:EDX.NX */
+	jz	no_long_mode
 
 	/* --- Page-table tree; every entry PRESENT | WRITE. --- */
 
@@ -158,26 +182,45 @@ _start:
 	movl	%eax, %cr3
 
 	movl	%cr4, %eax
-	orl	$0x20, %eax			/* CR4.PAE */
+	orl	$CR4_PAE, %eax
 	movl	%eax, %cr4
 
-	movl	$0xC0000080, %ecx		/* IA32_EFER */
+	movl	$MSR_EFER, %ecx
 	rdmsr
-	orl	$0x100, %eax			/* EFER.LME */
-	orl	$0x800, %eax			/* EFER.NXE -- else NX (PTE   */
-						/* bit 63) is a reserved bit  */
+	orl	$EFER_LME, %eax
+	orl	$EFER_NXE, %eax			/* else PTE bit 63 is reserved */
 	wrmsr
 
+	/* WP: ring 0 obeys read-only too, which copy-on-write relies on. */
 	movl	%cr0, %eax
-	orl	$0x80000000, %eax		/* CR0.PG */
-	orl	$0x00010000, %eax		/* CR0.WP -- ring 0 obeys the */
-						/* read-only bit too, which   */
-						/* copy-on-write relies on.   */
+	orl	$(CR0_PG | CR0_WP), %eax
 	movl	%eax, %cr0
 
 	lgdt	boot_gdtr
 
 	ljmp	$0x08, $entry64
+
+/*
+ * The message, on the screen in white on red and out of COM1 and the
+ * debug console, then a halt that stays halted.
+ */
+no_long_mode:
+	movl	$boot_no_lm_msg, %esi
+	movl	$0xB8000, %edi
+	movb	$0x4F, %ah
+	movw	$0x3F8, %dx
+2:
+	lodsb
+	testb	%al, %al
+	jz	3f
+	stosw
+	outb	%al, %dx
+	outb	%al, $0xE9
+	jmp	2b
+3:
+	cli
+	hlt
+	jmp	3b
 	.size	_start, . - _start
 
 /* ---------------------------------------------------------------------- *

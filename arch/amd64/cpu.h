@@ -166,8 +166,9 @@ cpu_set_kernel_rsp(uint64_t rsp)
 }
 
 /*
- * Point the boot CPU's GS base at block 0 and record its APIC id from
- * CPUID.  Must run before anything touches per-CPU state -- spin_lock
+ * Point the boot CPU's GS base at block 0, read its CPUID (cpu_identify)
+ * and record its APIC id.  Must run before anything touches per-CPU state
+ * or asks cpu_has -- spin_lock
  * does, through the preempt count -- so it is the first statement of
  * kmain.  (An AP sets its own base first thing in ap_entry.)  Silent: there
  * is no console yet; cpu_print checks the result.

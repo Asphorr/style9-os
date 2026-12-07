@@ -1,0 +1,136 @@
+/*-
+ * SPDX-License-Identifier: BSD-2-Clause
+ *
+ * Copyright (c) 2026 The Hobby OS Project
+ * All rights reserved.
+ */
+
+#ifndef _MACHINE_CPUFUNC_H_
+#define	_MACHINE_CPUFUNC_H_
+
+#include <stdint.h>
+
+/*
+ * The privileged instructions the kernel uses, one inline each, so
+ * machine-independent code says what it means and the asm lives here.
+ * The control-register writes are barriers to the compiler: what they
+ * change (paging, SMAP, the FPU) governs the memory accesses around them.
+ */
+
+static inline uint64_t
+rcr0(void)
+{
+	uint64_t	v;
+
+	__asm __volatile("mov %%cr0, %0" : "=r" (v));
+	return (v);
+}
+
+static inline void
+load_cr0(uint64_t v)
+{
+
+	__asm __volatile("mov %0, %%cr0" : : "r" (v) : "memory");
+}
+
+/* The faulting address of the last #PF on this CPU. */
+static inline uint64_t
+rcr2(void)
+{
+	uint64_t	v;
+
+	__asm __volatile("mov %%cr2, %0" : "=r" (v));
+	return (v);
+}
+
+static inline uint64_t
+rcr3(void)
+{
+	uint64_t	v;
+
+	__asm __volatile("mov %%cr3, %0" : "=r" (v));
+	return (v);
+}
+
+static inline void
+load_cr3(uint64_t v)
+{
+
+	__asm __volatile("mov %0, %%cr3" : : "r" (v) : "memory");
+}
+
+static inline uint64_t
+rcr4(void)
+{
+	uint64_t	v;
+
+	__asm __volatile("mov %%cr4, %0" : "=r" (v));
+	return (v);
+}
+
+static inline void
+load_cr4(uint64_t v)
+{
+
+	__asm __volatile("mov %0, %%cr4" : : "r" (v) : "memory");
+}
+
+/*
+ * Extended control registers; XCR0 is the XSAVE feature mask.  #UD unless
+ * CR4.OSXSAVE is set.
+ */
+static inline uint64_t
+rxcr(uint32_t reg)
+{
+	uint32_t	lo;
+	uint32_t	hi;
+
+	__asm __volatile("xgetbv" : "=a" (lo), "=d" (hi) : "c" (reg));
+	return (((uint64_t)hi << 32) | lo);
+}
+
+static inline void
+load_xcr(uint32_t reg, uint64_t v)
+{
+
+	__asm __volatile("xsetbv" : : "c" (reg), "a" ((uint32_t)v),
+	    "d" ((uint32_t)(v >> 32)) : "memory");
+}
+
+static inline uint64_t
+read_rflags(void)
+{
+	uint64_t	v;
+
+	__asm __volatile("pushfq; popq %0" : "=r" (v));
+	return (v);
+}
+
+static inline void
+invlpg(uint64_t va)
+{
+
+	__asm __volatile("invlpg (%0)" : : "r" ((uintptr_t)va) : "memory");
+}
+
+/* The body of a spin loop: kinder to a hyperthread sibling and the bus. */
+static inline void
+cpu_spinwait(void)
+{
+
+	__asm __volatile("pause");
+}
+
+/*
+ * Sleep until an interrupt, with interrupts on for the wait only.  `sti'
+ * takes effect after the next instruction, so none can land between it
+ * and the hlt and be slept through; they are off again on return.
+ */
+static inline void
+cpu_wait_interrupt(void)
+{
+
+	__asm __volatile("sti; hlt; cli" : : : "memory");
+}
+
+#endif /* !_MACHINE_CPUFUNC_H_ */

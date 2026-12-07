@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "cpu.h"
+#include "cpufunc.h"
 #include "intr.h"
 #include "kmem.h"
 #include "kprintf.h"
@@ -17,6 +18,7 @@
 #include "panic.h"
 #include "pmap.h"
 #include "pmm.h"
+#include "specialreg.h"
 #include "spinlock.h"
 #include "tsc.h"
 
@@ -48,13 +50,6 @@
 #define	PTE_NX			((uint64_t)1 << 63)
 
 #define	PTE_PA_MASK		((uint64_t)0x000FFFFFFFFFF000)
-
-/*
- * Write-protect: when set, a supervisor-mode store to a page whose PTE has
- * RW clear takes a #PF instead of succeeding.  Clear at reset; boot.S turns
- * it on beside CR0.PG.
- */
-#define	CR0_WP			((uint64_t)1 << 16)
 
 /*
  * Per-pmap state.  Lock key:
@@ -166,11 +161,8 @@ pt_idx(uint64_t va)
 void
 pmap_bootstrap(void)
 {
-	uint64_t	cr0;
-	uint64_t	cr3;
 
-	__asm__ __volatile__ ("mov %%cr3, %0" : "=r"(cr3));
-	kernel_pmap->pm_pml4_pa = cr3 & PTE_PA_MASK;
+	kernel_pmap->pm_pml4_pa = rcr3() & PTE_PA_MASK;
 	kernel_pmap->pm_pml4    =
 	    (uint64_t *)pmm_kva_from_pa(kernel_pmap->pm_pml4_pa);
 	kernel_pmap->pm_intermediates = 0;
@@ -181,8 +173,7 @@ pmap_bootstrap(void)
 	 * a kernel store through a read-only mapping succeeds silently, so
 	 * assert it rather than trust the assembly.
 	 */
-	__asm__ __volatile__ ("mov %%cr0, %0" : "=r"(cr0));
-	KASSERT((cr0 & CR0_WP) != 0,
+	KASSERT((rcr0() & CR0_WP) != 0,
 	    "pmap_bootstrap: CR0.WP is clear -- ring 0 ignores read-only");
 
 	/*
@@ -397,18 +388,12 @@ pmap_extract(struct pmap *pm, uint64_t va)
 void
 pmap_activate(struct pmap *pm)
 {
-	uint64_t	cr3_cur;
 
 	if (pm == NULL)
 		return;
-
-	__asm__ __volatile__ ("mov %%cr3, %0" : "=r"(cr3_cur));
-	if ((cr3_cur & PTE_PA_MASK) == pm->pm_pml4_pa)
+	if ((rcr3() & PTE_PA_MASK) == pm->pm_pml4_pa)
 		return;
-	__asm__ __volatile__ ("mov %0, %%cr3"
-	    :
-	    : "r"(pm->pm_pml4_pa)
-	    : "memory");
+	load_cr3(pm->pm_pml4_pa);
 }
 
 uint64_t
@@ -479,7 +464,7 @@ static void
 pmap_invlpg_local(uint64_t va)
 {
 
-	__asm__ __volatile__ ("invlpg (%0)" :: "r"((uintptr_t)va) : "memory");
+	invlpg(va);
 }
 
 /*
@@ -595,7 +580,7 @@ pmap_shootdown(uint64_t va)
 				}
 				break;
 			}
-			__asm__ __volatile__ ("pause");
+			cpu_spinwait();
 		}
 	}
 	us = tsc_to_us(tsc_read() - t0);

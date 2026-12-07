@@ -8,9 +8,11 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cpufunc.h"
 #include "fpu.h"
 #include "kprintf.h"
 #include "panic.h"
+#include "specialreg.h"
 
 /*
  * Clean FXSAVE image captured once by fpu_init: x87 in its post-FNINIT state
@@ -28,19 +30,10 @@ static uint8_t	fpu_template[FPU_XSAVE_AREA_SIZE] __attribute__((aligned(16)));
 void
 fpu_init_cpu(void)
 {
-	uint64_t	cr0;
-	uint64_t	cr4;
 
-	__asm __volatile("mov %%cr0, %0" : "=r"(cr0));
-	cr0 &= ~(1ULL << 2);	/* EM = 0: execute x87/SSE, do not emulate    */
-	cr0 |=  (1ULL << 1);	/* MP = 1: monitor coprocessor                */
-	cr0 &= ~(1ULL << 3);	/* TS = 0: eager FPU -- never trap #NM        */
-	__asm __volatile("mov %0, %%cr0" : : "r"(cr0));
-
-	__asm __volatile("mov %%cr4, %0" : "=r"(cr4));
-	cr4 |= (1ULL << 9);	/* OSFXSR: SSE + FXSAVE/FXRSTOR enabled       */
-	cr4 |= (1ULL << 10);	/* OSXMMEXCPT: SIMD FP faults reported as #XM */
-	__asm __volatile("mov %0, %%cr4" : : "r"(cr4));
+	/* Run x87/SSE, do not emulate it; eager, so never trap #NM. */
+	load_cr0((rcr0() & ~(CR0_EM | CR0_TS)) | CR0_MP);
+	load_cr4(rcr4() | CR4_OSFXSR | CR4_OSXMMEXCPT);
 }
 
 void
