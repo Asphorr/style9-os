@@ -71,6 +71,7 @@ static void	kmain_banner(uint32_t, uint32_t);
 static void	kmain_memory(uint32_t, uint32_t);
 static void	kmain_memory_smoke(void);
 static void	kmain_run_tests(void);
+static void	kmain_section(const char *);
 
 /*
  * Top-of-kernel entry, called from boot.S with a stack set up and the
@@ -108,7 +109,7 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	tty_voice_selftest();
 	kmain_banner(mb_magic, mb_info);
 
-	tty_puts("\nbringing CPU tables online...\n");
+	kmain_section("bringing CPU tables online...");
 
 	cpu_print();
 	tty_puts("  [ok] per-cpu block (gs base)\n");
@@ -643,7 +644,7 @@ static void
 kmain_memory(uint32_t mb_magic, uint32_t mb_info)
 {
 
-	tty_puts("\nbringing memory subsystem online...\n");
+	kmain_section("bringing memory subsystem online...");
 
 	memmap_init(mb_magic, mb_info);
 	memmap_print();
@@ -679,7 +680,7 @@ kmain_memory_smoke(void)
 	uint64_t	 pa;
 	size_t		 i;
 
-	tty_puts("\nmemory subsystem smoke test...\n");
+	kmain_section("memory subsystem smoke test...");
 
 	small  = kmalloc(16);
 	medium = kmalloc(256);
@@ -725,16 +726,32 @@ kmain_memory_smoke(void)
 	tty_puts("  [ok] smoke test passed\n");
 }
 
+/* A heading in the boot log: white, after a blank line. */
+static void
+kmain_section(const char *s)
+{
+
+	tty_puts("\n");
+	tty_set_attr(TTY_ATTR(TTY_WHITE, TTY_BLACK));
+	tty_puts(s);
+	tty_set_attr(TTY_ATTR(TTY_LIGHT_GRAY, TTY_BLACK));
+	tty_puts("\n");
+}
+
 static void
 kmain_banner(uint32_t mb_magic, uint32_t mb_info)
 {
+	size_t	i;
 
-	tty_set_attr(TTY_ATTR(TTY_LIGHT_GREEN, TTY_BLACK));
-	tty_puts("style9-os: kernel up\n");
-
+	/* A title bar, as the shell's: white on the chrome grey, the width. */
+	tty_batch_begin();
+	tty_set_attr(TTY_ATTR(TTY_WHITE, TTY_DARK_GRAY));
+	tty_puts(" style9-os");
+	for (i = 10; i < TTY_COLS - 10; i++)
+		tty_putc(' ');
+	tty_puts("kernel up \n");
 	tty_set_attr(TTY_ATTR(TTY_LIGHT_GRAY, TTY_BLACK));
-	tty_puts(
-	    "----------------------------------------\n");
+	tty_batch_end();
 
 	kprintf("  boot magic      : 0x%08x", mb_magic);
 	tty_set_attr(TTY_ATTR(TTY_LIGHT_GREEN, TTY_BLACK));

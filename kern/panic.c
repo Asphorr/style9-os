@@ -46,8 +46,13 @@ panic(const char *fmt, ...)
 
 	caller = __builtin_return_address(0);
 
+	/* A red badge, so the line is found on a screen of boot log. */
 	tty_set_attr(TTY_ATTR(TTY_LIGHT_RED, TTY_BLACK));
-	tty_puts("\n*** kernel panic: ");
+	tty_puts("\n");
+	tty_set_attr(TTY_ATTR(TTY_WHITE, TTY_RED));
+	tty_puts("*** kernel panic:");
+	tty_set_attr(TTY_ATTR(TTY_LIGHT_RED, TTY_BLACK));
+	tty_puts(" ");
 
 	va_start(ap, fmt);
 	kvprintf(fmt, ap);

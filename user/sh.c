@@ -20,9 +20,10 @@
  *	   }
  *
  * Rows 1-2 are a fixed status bar (name, task count, uptime) and a rule,
- * outside the scrolling region.  The session opens with a man-page-style
- * splash; the prompt is '$ ', preceded by 'err N' in red when the last
- * spawn failed.
+ * outside the scrolling region; while the prompt waits for a key the
+ * uptime ticks.  The session opens with a man-page-style splash; the
+ * prompt is 'style9 $ ', preceded by 'err N' in red when the last spawn
+ * failed.
  *
  * wait_child polls task_alive between 50 ms keyboard waits; there is no
  * exit-notification port and no $? from the child.
@@ -122,6 +123,7 @@ static mach_port_name_t		fg_taskport;
  */
 #define	ESC_BAR		"\x1b[100;97m"
 #define	ESC_BAR_DIM	"\x1b[100;37m"
+#define	BAR_DOT		"\xfa"		/* CP437 middle dot, a separator */
 
 /*
  * Rows 1-2 are the status line and its rule; rows 3 to SH_ROWS scroll.
@@ -151,6 +153,48 @@ read_byte(void)
 	if (rv != MACH_MSG_OK)
 		return (-1);
 	return ((int)(unsigned char)hdr.msgh_id);
+}
+
+static int	fetch_clock(struct svc_clock_reply *out);
+static uint64_t	paint_status_bar(void);
+
+/*
+ * The second the status bar shows, and whether its counters may be out of
+ * date (a command ran since); prompt() sets that.
+ */
+static uint64_t	sh_bar_s;
+static int	sh_bar_stale = 1;
+
+/*
+ * read_byte_ticking: read_byte, repainting the status bar when the second
+ * it shows has passed, so a prompt left alone still counts.  Typing costs
+ * a clock query per key; the bar is painted at most once a second.
+ */
+static int
+read_byte_ticking(void)
+{
+	struct svc_clock_reply	ck;
+	struct mach_msg_header	hdr;
+	uint64_t		now_ms;
+	int			rv;
+
+	(void)fetch_clock(&ck);
+	now_ms = ck.cr_uptime_ms;
+	for (;;) {
+		if (sh_bar_stale || now_ms / 1000ull != sh_bar_s) {
+			now_ms = paint_status_bar();
+			sh_bar_s = now_ms / 1000ull;
+			sh_bar_stale = 0;
+		}
+		rv = mach_msg_recv_timed(g_kbd_stream, &hdr, sizeof(hdr),
+		    1000ull - now_ms % 1000ull + 5ull);
+		if (rv == MACH_MSG_OK)
+			return ((int)(unsigned char)hdr.msgh_id);
+		if (rv != MACH_E_TIMEOUT)
+			return (-1);
+		(void)fetch_clock(&ck);
+		now_ms = ck.cr_uptime_ms;
+	}
 }
 
 /* ---- keys, not bytes ---------------------------------------------- */
@@ -187,8 +231,12 @@ struct sh_keypress {
 	char		kp_ch;
 };
 
+/*
+ * `ticking': the wait for the key's first byte keeps the status bar's
+ * clock going; the rest of a sequence follows at once.
+ */
 static void
-read_key(struct sh_keypress *out)
+read_key(struct sh_keypress *out, int ticking)
 {
 	int	c;
 	int	arg;
@@ -196,7 +244,7 @@ read_key(struct sh_keypress *out)
 	out->kp_key = SH_K_EOF;
 	out->kp_ch  = 0;
 
-	c = read_byte();
+	c = ticking ? read_byte_ticking() : read_byte();
 	if (c < 0)
 		return;
 	if (c != 0x1b) {
@@ -624,15 +672,18 @@ sh_gauge(char *dst, size_t off, size_t cap, uint64_t used, uint64_t total,
  * paint_status_bar: the two rows above the scrolling region, a title bar
  * and a rule.  They never scroll; this refreshes the counters.  The
  * cursor is hidden for the trip, or it is seen jumping to the top and
- * back at every prompt.
+ * back at every tick.  Returns the uptime shown, in milliseconds.
  */
-static void
+static uint64_t
 paint_status_bar(void)
 {
 	struct svc_clock_reply	ck;
 	struct svc_stats_reply	st;
-	char			out[256];
+	char			out[512];
+	char			right[192];
+	char			hms[24];
 	size_t			off;
+	size_t			r;
 	size_t			vis;
 	uint64_t		s, m, h;
 
@@ -644,55 +695,52 @@ paint_status_bar(void)
 	m = s / 60ull;
 	s = s - m * 60ull;
 
-	puts(ESC_HIDE_CUR);
-	puts(ESC_SAVE_CUR);
-	puts(ESC_HOME);
+	/*
+	 * Right: tasks, threads, memory and uptime, the counters quieter
+	 * than their numbers, padded by visible width so the clock ends in
+	 * column 79.
+	 */
+	r = 0;
+	r = sh_append(right, r, sizeof(right), ESC_BAR);
+	r = sh_append_uint(right, r, sizeof(right), (unsigned)st.sr_task_count);
+	r = sh_append(right, r, sizeof(right), ESC_BAR_DIM " tasks " BAR_DOT " "
+	    ESC_BAR);
+	r = sh_append_uint(right, r, sizeof(right),
+	    (unsigned)st.sr_thread_count);
+	r = sh_append(right, r, sizeof(right), ESC_BAR_DIM " threads " BAR_DOT
+	    " " ESC_BAR);
+	r = sh_append_uint(right, r, sizeof(right),
+	    (unsigned)(st.sr_pmm_used_pages / 256ull));
+	r = sh_append(right, r, sizeof(right), ESC_BAR_DIM " MiB " BAR_DOT
+	    " up " ESC_BAR);
+	off = sh_append_uint(hms, 0, sizeof(hms), (unsigned)h);
+	hms[off++] = ':';
+	hms[off++] = (char)('0' + ((unsigned)(m / 10) % 10));
+	hms[off++] = (char)('0' + ((unsigned)m % 10));
+	hms[off++] = ':';
+	hms[off++] = (char)('0' + ((unsigned)(s / 10) % 10));
+	hms[off++] = (char)('0' + ((unsigned)s % 10));
+	hms[off]   = '\0';
+	r = sh_append(right, r, sizeof(right), hms);
+	right[r] = '\0';
 
 	/*
-	 * Left: the name.  Right: task count and uptime, padded by visible
-	 * width so the clock ends in column 79.
+	 * One write for the trip, so the cursor is never seen at the top:
+	 * hidden, saved, the bar, the rule under it, restored, shown.
 	 */
 	off = 0;
-	off = sh_append(out, off, sizeof(out), ESC_BAR);
-	off = sh_append(out, off, sizeof(out), " style9-os(9)");
-	vis = 13;
-
-	off = sh_append(out, off, sizeof(out), ESC_BAR_DIM);
-	{
-		char	right[48];
-		size_t	r;
-
-		r = 0;
-		r = sh_append_uint(right, r, sizeof(right),
-		    (unsigned)st.sr_task_count);
-		r = sh_append(right, r, sizeof(right), " tasks   ");
-		r = sh_append_uint(right, r, sizeof(right), (unsigned)h);
-		right[r++] = ':';
-		right[r++] = (char)('0' + ((unsigned)(m / 10) % 10));
-		right[r++] = (char)('0' + ((unsigned)m % 10));
-		right[r++] = ':';
-		right[r++] = (char)('0' + ((unsigned)(s / 10) % 10));
-		right[r++] = (char)('0' + ((unsigned)s % 10));
-		right[r]   = '\0';
-
-		off = sh_pad(out, off, sizeof(out), ' ',
-		    79 - vis - sh_visible(right));
-		off = sh_append(out, off, sizeof(out), right);
-	}
+	off = sh_append(out, off, sizeof(out),
+	    ESC_HIDE_CUR ESC_SAVE_CUR ESC_HOME ESC_BAR " style9-os");
+	vis = 10;
+	off = sh_pad(out, off, sizeof(out), ' ', 79 - vis - sh_visible(right));
+	off = sh_append(out, off, sizeof(out), right);
 	off = sh_pad(out, off, sizeof(out), ' ', 1);
-	off = sh_append(out, off, sizeof(out), ESC_RESET);
-	if (off + 1 < sizeof(out))
-		out[off++] = '\n';
+	off = sh_append(out, off, sizeof(out), ESC_RESET "\n" ESC_FG_DGRAY);
+	off = sh_pad(out, off, sizeof(out), BOX_H, SH_COLS);
+	off = sh_append(out, off, sizeof(out),
+	    ESC_RESET ESC_REST_CUR ESC_SHOW_CUR);
 	(void)write(out, off);
-
-	off = 0;
-	off = sh_append(out, off, sizeof(out), ESC_FG_DGRAY);
-	off = sh_pad(out, off, sizeof(out), BOX_H, 80);
-	off = sh_append(out, off, sizeof(out), ESC_RESET);
-	(void)write(out, off);
-
-	puts(ESC_REST_CUR);
-	puts(ESC_SHOW_CUR);
+	return (ck.cr_uptime_ms);
 }
 
 /*
@@ -807,8 +855,8 @@ paint_splash(void)
 /*
  * The prompt is both bytes to emit (with SGR colour) and a width in
  * columns, which the line editor needs to put the cursor back after
- * repainting the line.  It is a bold white '$ ', preceded by 'err N' in
- * light red after a failure.
+ * repainting the line.  It is the host name in cyan and a bold white
+ * '$ ', preceded by 'err N' in light red after a failure.
  */
 #define	SH_PROMPT_MAX	64
 
@@ -871,6 +919,9 @@ prompt_build(void)
 		off = sh_append(sh_prompt, off, sizeof(sh_prompt), "  ");
 		sh_prompt_cols += 2;
 	}
+	off = sh_append(sh_prompt, off, sizeof(sh_prompt),
+	    ESC_FG_CYAN "style9 ");
+	sh_prompt_cols += 7;
 	off = sh_append(sh_prompt, off, sizeof(sh_prompt), ESC_FG_WHITE);
 	off = sh_append(sh_prompt, off, sizeof(sh_prompt), "$ ");
 	sh_prompt_cols += 2;
@@ -1324,7 +1375,7 @@ pager_show(const char *text, size_t len, const char *title)
 	pager_repaint(text, total_lines, top, title);
 
 	while (!quit) {
-		read_key(&kp);
+		read_key(&kp, 0);	/* the pager has the whole screen */
 		if (kp.kp_key == SH_K_EOF || kp.kp_key == SH_K_ESC)
 			break;
 
@@ -1777,16 +1828,16 @@ line_refresh(struct sh_line *ln)
 }
 
 /*
- * A fresh prompt: refresh the chrome, leave a blank row, draw an empty
- * line.  line_refresh emits the prompt, so only it knows where the text
- * of a line begins.
+ * A fresh prompt: leave a blank row, draw an empty line.  The chrome is
+ * the wait's to refresh (read_byte_ticking).  line_refresh emits the
+ * prompt, so only it knows where the text of a line begins.
  */
 static void
 prompt(void)
 {
 	struct sh_line	empty;
 
-	paint_status_bar();
+	sh_bar_stale = 1;
 	puts("\n");
 	prompt_build();
 	line_clear(&empty);
@@ -1999,7 +2050,7 @@ repl(void)
 	prompt();
 
 	for (;;) {
-		read_key(&kp);
+		read_key(&kp, 1);
 
 		switch (kp.kp_key) {
 		case SH_K_EOF:

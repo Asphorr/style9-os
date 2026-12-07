@@ -813,7 +813,7 @@ MAN_TXTS    := $(MAN_SOURCES:docs/man/%.9=$(OBJDIR)/%.9.txt)
 MAN_OBJS    := $(MAN_SOURCES:docs/man/%.9=$(OBJDIR)/%_man.o)
 
 $(OBJDIR)/%.9.txt: docs/man/%.9 | $(OBJDIR)
-	mandoc -Tutf8 $< | col -b > $@
+	mandoc -Tascii $< | col -b > $@
 
 $(OBJDIR)/%_man.o: $(OBJDIR)/%.9.txt
 	cd $(OBJDIR) && $(OBJCOPY) -I binary -O elf64-x86-64 -B i386	\
