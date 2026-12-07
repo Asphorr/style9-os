@@ -335,7 +335,7 @@ mouse_init(void)
 	i8042_drain();
 
 	if (id >= 0) {
-		irq_install(MOUSE_IRQ, mouse_irq);
+		irq_install(MOUSE_IRQ, "mouse", mouse_irq);
 		pic_unmask(MOUSE_CASCADE_IRQ);
 		pic_unmask(MOUSE_IRQ);
 	}

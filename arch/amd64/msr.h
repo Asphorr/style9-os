@@ -17,6 +17,9 @@
  */
 
 #define	MSR_APIC_BASE		0x0000001B	/* IA32_APIC_BASE       */
+#define	MSR_MCG_CAP		0x00000179
+#define	MSR_MCG_STATUS		0x0000017A
+#define	MSR_MCG_CTL		0x0000017B
 #define	MSR_EFER		0xC0000080
 #define	MSR_STAR		0xC0000081
 #define	MSR_LSTAR		0xC0000082
@@ -36,6 +39,29 @@
 #define	APIC_BASE_EXTD		SR_BIT(10)	/* x2APIC mode enabled      */
 #define	APIC_BASE_EN		SR_BIT(11)	/* APIC globally enabled    */
 #define	APIC_BASE_ADDR_MASK	0x000FFFFFFFFFF000
+
+/*
+ * Machine-check architecture: one bank of four MSRs per error source,
+ * MCG_CAP saying how many.
+ */
+#define	MSR_MC_CTL(i)		(0x400 + 4 * (i))
+#define	MSR_MC_STATUS(i)	(0x401 + 4 * (i))
+#define	MSR_MC_ADDR(i)		(0x402 + 4 * (i))
+#define	MSR_MC_MISC(i)		(0x403 + 4 * (i))
+#define	MC_LEGACY_BANKS		32	/* 0x400-0x47F */
+
+#define	MCG_CAP_COUNT		0xFF		/* banks                    */
+#define	MCG_CAP_CTL_P		SR_BIT(8)	/* MCG_CTL is there         */
+#define	MCG_STATUS_RIPV		SR_BIT(0)	/* the saved RIP may resume */
+#define	MCG_STATUS_EIPV		SR_BIT(1)	/* the saved RIP is at fault */
+#define	MCG_STATUS_MCIP		SR_BIT(2)	/* a machine check is live  */
+#define	MC_STATUS_VAL		SR_BIT(63)
+#define	MC_STATUS_OVER		SR_BIT(62)	/* an earlier one was lost  */
+#define	MC_STATUS_UC		SR_BIT(61)	/* uncorrected              */
+#define	MC_STATUS_EN		SR_BIT(60)
+#define	MC_STATUS_MISCV		SR_BIT(59)
+#define	MC_STATUS_ADDRV		SR_BIT(58)
+#define	MC_STATUS_PCC		SR_BIT(57)	/* context corrupt          */
 
 #ifndef __ASSEMBLER__
 

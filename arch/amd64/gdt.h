@@ -27,7 +27,8 @@
  *
  * The TSS exists so a #PF/#GP/IRQ taken in ring 3 lands on the thread's
  * kernel stack, which the scheduler installs as RSP0, rather than on the
- * user stack.
+ * user stack; and so #DF, NMI and #MC land on stacks of their own from
+ * any ring (trap.h).
  */
 
 #define	GDT_NULL		0x00
@@ -59,5 +60,14 @@ void	gdt_init_cpu(void);
  * kstack, and the user launchers before their first iretq.
  */
 void	tss_set_rsp0(uint64_t rsp);
+
+/*
+ * The interrupt stacks (trap.h's IST slots, 1-based): what a CPU's TSS
+ * holds for `slot', and where that CPU's stack for it lies.  Zero for a
+ * slot or CPU out of range.
+ */
+uint64_t	tss_ist(unsigned int cpu, unsigned int slot);
+void		gdt_ist_range(unsigned int cpu, unsigned int slot,
+		    uintptr_t *lo, uintptr_t *hi);
 
 #endif /* !_MACHINE_GDT_H_ */

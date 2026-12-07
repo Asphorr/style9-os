@@ -72,7 +72,7 @@ pit_init(unsigned int hz)
 	outb(PIT_PORT_CH0, (uint8_t)(divisor & 0xFF));
 	outb(PIT_PORT_CH0, (uint8_t)((divisor >> 8) & 0xFF));
 
-	irq_install(0, pit_isr);
+	irq_install(0, "pit", pit_isr);
 	pic_unmask(0);
 
 	kprintf("pit: %u Hz requested, %u Hz programmed "

@@ -29,12 +29,7 @@
  * mode would fault on these reads, so lapic_init checks and refuses.
  */
 
-/*
- * Vectors above the 8259's 32..47 window.  Spurious is 0xFF because older
- * APICs hardwire the low four bits of the spurious vector to one.
- */
-#define	LAPIC_VEC_TIMER		0xF0
-#define	LAPIC_VEC_SPURIOUS	0xFF
+/* Its vectors, the timer's and the spurious one, are in intr.h. */
 
 /*
  * Find this CPU's APIC, map its registers uncacheable, software-enable it
@@ -125,6 +120,12 @@ bool		lapic_ipi_startup(uint32_t apic_id, uint64_t tramp_pa);
  * pmap_tlb_poll is that service; kern/spinlock.c calls it while spinning.
  */
 bool		lapic_ipi_vector(uint32_t apic_id, uint8_t vec);
+
+/*
+ * An NMI to the processor with this APIC id, the calling one included: it
+ * arrives through the NMI gate whatever RFLAGS.IF says (trap.h).
+ */
+bool		lapic_ipi_nmi(uint32_t apic_id);
 
 /*
  * APIC timer counting rate in ticks per second at the probe's divisor,

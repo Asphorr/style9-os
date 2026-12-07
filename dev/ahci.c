@@ -1509,7 +1509,7 @@ ahci_selftest(void)
 		    sc);
 		if (kind == PCI_INTR_INTX) {
 			intr0 = sc->sc_n_intr;
-			msi0  = intr_msi_count(sc->sc_dev->pd_msi_vec);
+			msi0  = intr_vector_count(sc->sc_dev->pd_msi_vec);
 			if (!st_reads(ap, got) || !st_same(ref, got,
 			    32 * 4096)) {
 				kprintf("ahci: FAIL -- reads over the pci line "
@@ -1517,7 +1517,8 @@ ahci_selftest(void)
 				failed = true;
 			}
 			intx_n = sc->sc_n_intr - intr0;
-			msi_n  = intr_msi_count(sc->sc_dev->pd_msi_vec) - msi0;
+			msi_n  = intr_vector_count(sc->sc_dev->pd_msi_vec) -
+			    msi0;
 			if (!failed && (intx_n == 0 || msi_n != 0)) {
 				kprintf("ahci: FAIL -- over the pci line: %llu "
 				    "interrupt(s), and MSI fired %llu time(s) "
@@ -1536,13 +1537,13 @@ ahci_selftest(void)
 		}
 		if (failed)
 			goto out;
-		msi0 = intr_msi_count(sc->sc_dev->pd_msi_vec);
+		msi0 = intr_vector_count(sc->sc_dev->pd_msi_vec);
 		if (!st_reads(ap, got) || !st_same(ref, got, 32 * 4096)) {
 			kprintf("ahci: FAIL -- reads after MSI came back went "
 			    "wrong\n");
 			goto out;
 		}
-		msi_n = intr_msi_count(sc->sc_dev->pd_msi_vec) - msi0;
+		msi_n = intr_vector_count(sc->sc_dev->pd_msi_vec) - msi0;
 		if (msi_n == 0) {
 			kprintf("ahci: FAIL -- MSI is back on and did not "
 			    "fire\n");

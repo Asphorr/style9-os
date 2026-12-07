@@ -14,6 +14,7 @@
 #include "clock.h"
 #include "cpu.h"
 #include "dev_subsystem.h"
+#include "intr.h"
 #include "klog.h"
 #include "kmem.h"
 #include "kprintf.h"
@@ -49,6 +50,7 @@ static int	cmd_task(int, char **);
 static int	cmd_thread(int, char **);
 static int	cmd_sched(int, char **);
 static int	cmd_cpu(int, char **);
+static int	cmd_intr(int, char **);
 static int	cmd_yield(int, char **);
 static int	cmd_stress(int, char **);
 static int	cmd_crash(int, char **);
@@ -82,6 +84,7 @@ const struct shell_cmd	shell_cmds[] = {
 	{ "thread", "list threads",                           cmd_thread },
 	{ "sched",  "scheduler state + ctx switches",         cmd_sched  },
 	{ "cpu",    "per-cpu state; `cpu census N' for a UART census", cmd_cpu    },
+	{ "intr",   "interrupts per vector, and NMIs",        cmd_intr   },
 	{ "yield",  "yield to next thread (then return)",     cmd_yield  },
 	{ "stress", "stress <mem|boundary|timer|port|thread|preempt>", cmd_stress },
 	{ "mach",   "mach <ls|clock|stats|tasks> (bootstrap-served RPCs)",
@@ -397,6 +400,16 @@ cmd_cpu(int argc, char *argv[])
 
 	cpu_dump();
 	lapic_timer_report();
+	return (0);
+}
+
+static int
+cmd_intr(int argc, char *argv[])
+{
+
+	(void)argc;
+	(void)argv;
+	intr_stats();
 	return (0);
 }
 

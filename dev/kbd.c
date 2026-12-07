@@ -116,7 +116,7 @@ void
 kbd_init(void)
 {
 
-	irq_install(KBD_IRQ, kbd_irq);
+	irq_install(KBD_IRQ, "kbd", kbd_irq);
 	pic_unmask(KBD_IRQ);
 }
 

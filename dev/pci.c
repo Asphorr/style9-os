@@ -630,7 +630,8 @@ pci_msi_enable(struct pci_dev *d)
 	if (cap == 0)
 		return (PCI_E_NOVEC);
 	if (d->pd_msi_vec == 0) {
-		d->pd_msi_vec = intr_msi_alloc(pci_intr_entry, d);
+		d->pd_msi_vec = intr_vector_alloc(d->pd_driver != NULL ?
+		    d->pd_driver->pdr_name : "pci-msi", pci_intr_entry, d);
 		if (d->pd_msi_vec == 0)
 			return (PCI_E_NOVEC);
 	}
@@ -702,7 +703,7 @@ pci_intx_enable(struct pci_dev *d)
 
 	if (h == NULL) {
 		pci_elcr_level(line);
-		irq_install(line, pci_intx_isr);
+		irq_install(line, "pci-intx", pci_intx_isr);
 	}
 	(void)pci_command(d, 0, PCIM_CMD_INTXDIS);
 	pic_unmask(line);

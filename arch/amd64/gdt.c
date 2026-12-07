@@ -9,6 +9,7 @@
 
 #include "cpu.h"
 #include "gdt.h"
+#include "trap.h"
 
 /*
  * The eight 8-byte descriptors that make up a GDT.  Indices 6 and 7
@@ -43,8 +44,9 @@ struct gdt_ptr {
 static struct gdt_ptr	gdtr[MAXCPU];
 
 /*
- * 64-bit TSS, wire format imposed by Intel SDM Vol 3.  Only RSP0 is used
- * (loaded on an interrupt or exception from ring 3); IST stays zero.
+ * 64-bit TSS, wire format imposed by Intel SDM Vol 3.  RSP0 is the stack
+ * an interrupt or exception from ring 3 lands on; ist[0..2] are IST 1-3,
+ * the stacks of #DF, NMI and #MC from any ring (trap.h).
  */
 struct tss {
 	uint32_t	reserved0;
@@ -61,6 +63,13 @@ struct tss {
 _Static_assert(sizeof(struct tss) == 104, "tss must be 104 bytes");
 
 static struct tss	tss[MAXCPU] __attribute__((aligned(16)));
+
+/*
+ * Static, not allocated: the boot CPU loads its TSS before there is an
+ * allocator, and a stack that could be missing is no use to a #DF.
+ */
+static uint8_t		ist_stack[MAXCPU][IST_COUNT][IST_STACK_SIZE]
+			    __attribute__((aligned(16)));
 
 /*
  * Fill the flat descriptors.  Written out, not copied from a template: the
@@ -100,11 +109,15 @@ void
 gdt_init_cpu(void)
 {
 	unsigned int	me;
+	unsigned int	k;
 
 	me = cpu_id();
 
 	tss[me].rsp0 = 0;
 	tss[me].io_map_base = sizeof(struct tss);
+	for (k = 0; k < IST_COUNT; k++)
+		tss[me].ist[k] = (uint64_t)(uintptr_t)&ist_stack[me][k][0] +
+		    IST_STACK_SIZE;
 
 	gdt_fill_flat(gdt[me]);
 	gdt_set_tss(gdt[me], (uint64_t)(uintptr_t)&tss[me],
@@ -148,4 +161,26 @@ tss_set_rsp0(uint64_t rsp)
 {
 
 	tss[cpu_id()].rsp0 = rsp;
+}
+
+uint64_t
+tss_ist(unsigned int cpu, unsigned int slot)
+{
+
+	if (cpu >= MAXCPU || slot < 1 || slot > IST_COUNT)
+		return (0);
+	return (tss[cpu].ist[slot - 1]);
+}
+
+void
+gdt_ist_range(unsigned int cpu, unsigned int slot, uintptr_t *lo,
+    uintptr_t *hi)
+{
+
+	*lo = 0;
+	*hi = 0;
+	if (cpu >= MAXCPU || slot < 1 || slot > IST_COUNT)
+		return;
+	*lo = (uintptr_t)&ist_stack[cpu][slot - 1][0];
+	*hi = *lo + IST_STACK_SIZE;
 }

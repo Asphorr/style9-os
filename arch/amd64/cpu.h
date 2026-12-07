@@ -107,6 +107,14 @@ struct cpu {
 	volatile uint64_t	 cp_switches;		/* (i)              */
 
 	/*
+	 * NMIs taken here and how many no source claimed; #MC entries that
+	 * were INT 18, not the hardware.  Written only in those handlers.
+	 */
+	volatile uint64_t	 cp_nmi_count;		/* (i)              */
+	volatile uint64_t	 cp_nmi_unknown;	/* (i)              */
+	volatile uint64_t	 cp_mc_soft;		/* (i)              */
+
+	/*
 	 * Set by mp_release_aps once the per-CPU state this CPU will inherit
 	 * is settled; the AP's parking loop waits for it.
 	 */

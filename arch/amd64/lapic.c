@@ -56,6 +56,7 @@
  * going out loses one of them.
  */
 #define	ICR_DELIVERY_PENDING	(1u << 12)
+#define	ICR_MODE_NMI		(4u << 8)
 #define	ICR_MODE_INIT		(5u << 8)
 #define	ICR_MODE_STARTUP	(6u << 8)
 #define	ICR_LEVEL_ASSERT	(1u << 14)
@@ -229,6 +230,13 @@ lapic_ipi_startup(uint32_t apic_id, uint64_t tramp_pa)
 }
 
 bool
+lapic_ipi_nmi(uint32_t apic_id)
+{
+
+	return (lapic_ipi_send(apic_id, ICR_MODE_NMI | ICR_LEVEL_ASSERT));
+}
+
+bool
 lapic_ipi_vector(uint32_t apic_id, uint8_t vec)
 {
 
@@ -347,10 +355,10 @@ lapic_init(void)
 	/*
 	 * Software-enable, and name the spurious vector: what the CPU takes
 	 * when an interrupt is withdrawn between arbitration and acknowledge.
-	 * It deliberately has no handler, so the dispatcher ignores it
-	 * without an EOI -- there is no in-service bit behind it.
+	 * The dispatcher counts it and sends no EOI -- there is no in-service
+	 * bit behind it.
 	 */
-	lapic_write(LAPIC_SVR, LAPIC_VEC_SPURIOUS | LAPIC_SVR_ENABLE);
+	lapic_write(LAPIC_SVR, INTR_VEC_SPURIOUS | LAPIC_SVR_ENABLE);
 
 	/*
 	 * The id from the register replaces the one recorded earlier (CPUID
@@ -433,11 +441,11 @@ lapic_timer_probe(void)
 	 * dispatcher all to be right.
 	 */
 	__atomic_store_n(&curcpu()->cp_timer_ticks, 0, __ATOMIC_RELAXED);
-	intr_install_local(LAPIC_VEC_TIMER, lapic_timer_isr);
+	intr_install_local(INTR_VEC_TIMER, "apic-timer", lapic_timer_isr);
 
 	lapic_write(LAPIC_TIMER_ICR, lapic_hz / LAPIC_PROBE_HZ);
 	lapic_write(LAPIC_LVT_TIMER,
-	    LAPIC_VEC_TIMER | LVT_DELIVERY_FIXED | LVT_TIMER_PERIODIC);
+	    INTR_VEC_TIMER | LVT_DELIVERY_FIXED | LVT_TIMER_PERIODIC);
 
 	c0 = tsc_read();
 	pit0 = pit_ticks();
@@ -495,11 +503,11 @@ lapic_timer_arm(unsigned int hz)
 	__atomic_store_n(&cp->cp_timer_ticks, 0, __ATOMIC_RELAXED);
 	cp->cp_timer_start = tsc_read();
 
-	intr_install_local(LAPIC_VEC_TIMER, lapic_timer_isr);
+	intr_install_local(INTR_VEC_TIMER, "apic-timer", lapic_timer_isr);
 
 	lapic_write(LAPIC_TIMER_DCR, LAPIC_DCR_DIV16);
 	lapic_write(LAPIC_LVT_TIMER,
-	    LAPIC_VEC_TIMER | LVT_DELIVERY_FIXED | LVT_TIMER_PERIODIC);
+	    INTR_VEC_TIMER | LVT_DELIVERY_FIXED | LVT_TIMER_PERIODIC);
 	lapic_write(LAPIC_TIMER_ICR, icr);
 
 	return (true);

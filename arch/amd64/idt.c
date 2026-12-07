@@ -10,6 +10,7 @@
 
 #include "gdt.h"
 #include "idt.h"
+#include "trap.h"
 
 struct idt_entry {
 	uint16_t	ie_offset_lo;
@@ -66,10 +67,22 @@ idt_init(void)
 	for (i = 0; i < IDT_NSTUBS; i++)
 		idt_set_gate(i, isr_table[i], GDT_KCODE, 0, attr);
 
+	/* The three that may arrive on a stack not to be trusted. */
+	idt_set_gate(T_DF, isr_table[T_DF], GDT_KCODE, IST_DF, attr);
+	idt_set_gate(T_NMI, isr_table[T_NMI], GDT_KCODE, IST_NMI, attr);
+	idt_set_gate(T_MC, isr_table[T_MC], GDT_KCODE, IST_MC, attr);
+
 	idtr.ip_limit = (uint16_t)(sizeof(idt) - 1);
 	idtr.ip_base  = (uint64_t)(uintptr_t)&idt;
 
 	idt_load();
+}
+
+unsigned int
+idt_gate_ist(unsigned int vec)
+{
+
+	return (vec < IDT_NENTRIES ? (unsigned int)(idt[vec].ie_ist & 0x7) : 0);
 }
 
 void

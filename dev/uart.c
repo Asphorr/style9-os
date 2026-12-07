@@ -137,7 +137,7 @@ void
 uart_enable_rx(void)
 {
 
-	irq_install(COM1_IRQ, uart_irq);
+	irq_install(COM1_IRQ, "com1", uart_irq);
 	pic_unmask(COM1_IRQ);
 	outb(COM_IER(uart_base), IER_ERBFI);
 }

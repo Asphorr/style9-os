@@ -124,6 +124,7 @@ OBJS	= \
 	$(OBJDIR)/pic.o		\
 	$(OBJDIR)/isr.o		\
 	$(OBJDIR)/intr.o	\
+	$(OBJDIR)/trap.o	\
 	$(OBJDIR)/pit.o		\
 	$(OBJDIR)/pmap.o	\
 	$(OBJDIR)/smap.o	\

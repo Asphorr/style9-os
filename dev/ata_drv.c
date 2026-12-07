@@ -238,7 +238,7 @@ ata_drv_init(void)
 		 * here on.  IDENTIFY still polls: whether the interrupt
 		 * arrives is what this probe finds out.
 		 */
-		irq_install(channels[ci].ch_irq,
+		irq_install(channels[ci].ch_irq, ci == 0 ? "ata0" : "ata1",
 		    ci == 0 ? ata_irq14 : ata_irq15);
 		pic_unmask(channels[ci].ch_irq);
 		channels[ci].ch_n_irq = 0;

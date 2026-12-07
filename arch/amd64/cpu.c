@@ -20,6 +20,7 @@
 #include "syscall.h"
 #include "task.h"
 #include "thread.h"
+#include "trap.h"
 #include "uart.h"
 
 /*
@@ -67,15 +68,17 @@ cpu_bsp_init(void)
  *	no CR4.SMAP	-- kernel dereferences of user pointers do not fault,
  *			   on that CPU only.
  *	no EFER.SCE	-- #UD on the first system call made there.
+ *	no CR4.MCE	-- a machine check there shuts the CPU down instead
+ *			   of saying what failed.
  *
  * CR0.CD and CR0.NW (caches off after INIT) are cleared earlier, in
  * aptramp.S, in the write that turns paging on.
  *
  * The boot CPU does not call this: it gets CR0.WP from boot.S and the rest
- * from kmain.  fpu_init and syscall_init call the same per-CPU halves used
- * here, so each fact has one copy; smap_enable_runtime and smep_enable set
- * their CR4 bits on the boot CPU, and smap_init_cpu copies each one only
- * where the kernel turned it on.
+ * from kmain.  fpu_init, syscall_init and trap_init call the same per-CPU
+ * halves used here, so each fact has one copy; smap_enable_runtime and
+ * smep_enable set their CR4 bits on the boot CPU, and smap_init_cpu copies
+ * each one only where the kernel turned it on.
  */
 void
 cpu_state_init(void)
@@ -90,6 +93,7 @@ cpu_state_init(void)
 	fpu_init_cpu();
 	smap_init_cpu();
 	syscall_init_cpu();
+	trap_init_cpu();
 }
 
 void

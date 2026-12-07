@@ -8,8 +8,39 @@
 #ifndef _MACHINE_INTR_H_
 #define	_MACHINE_INTR_H_
 
+/*
+ * The IDT's 256 vectors, by owner.  Every number below is here and
+ * nowhere else; the APIC serves the highest pending vector first, so the
+ * order is also a priority.
+ *
+ *	0x00-0x1F	CPU exceptions (trap.h)
+ *	0x20-0x2F	8259 lines 0-15 (irq_install)
+ *	0x30-0x4F	reserved
+ *	0x50-0xDF	allocated on demand: MSI, and whatever else asks
+ *			(intr_vector_alloc)
+ *	0xE0-0xEF	inter-processor interrupts (intr_install_local)
+ *	0xF0		the local APIC timer
+ *	0xFF		the APIC's spurious vector, never acknowledged
+ */
+#define	INTR_PIC_BASE		0x20
+#define	INTR_PIC_LINES		16
+#define	INTR_LOCAL_BASE		0x30	/* the APIC's from here up */
+#define	INTR_DYN_FIRST		0x50
+#define	INTR_DYN_LAST		0xDF
+#define	INTR_VEC_TLB		0xE0	/* forget these translations */
+#define	INTR_VEC_RESCHED	0xE1	/* look at the runqueue      */
+#define	INTR_VEC_WHERE		0xE2	/* say where you are         */
+#define	INTR_VEC_TIMER		0xF0
+#define	INTR_VEC_SPURIOUS	0xFF	/* low nibble all ones: old APICs */
+#define	INTR_NVECTORS		256
+
+#ifndef __ASSEMBLER__
+
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+
+#include "specialreg.h"
 
 /*
  * Trap frame built by the stubs in isr.S.  Field order is frozen against
@@ -47,56 +78,72 @@ struct trapframe {
 	uint64_t	tf_ss;
 };
 
+_Static_assert(INTR_PIC_BASE + INTR_PIC_LINES <= INTR_LOCAL_BASE &&
+    INTR_LOCAL_BASE <= INTR_DYN_FIRST && INTR_DYN_LAST < INTR_VEC_TLB &&
+    INTR_VEC_WHERE < INTR_VEC_TIMER && INTR_VEC_TIMER < INTR_VEC_SPURIOUS,
+    "the vector layout overlaps itself");
+
 typedef void (*irq_handler_t)(struct trapframe *);
 
+/*
+ * The C side of every IDT stub: exceptions to trap_dispatch, interrupts
+ * to their handlers, each acknowledged to its own chip.
+ */
 void	intr_dispatch(struct trapframe *);
-void	irq_install(unsigned int irq, irq_handler_t);
+
+/*
+ * What a return to ring 3 from an interrupt or exception owes the thread:
+ * a pending kill carried out, a pending Darwin signal delivered.  Nothing
+ * for a frame from the kernel.
+ */
+void	intr_user_return(struct trapframe *);
+
+/*
+ * Handle 8259 line `irq'.  `name' is the source as `intr' lists it, a
+ * string that outlives the handler.
+ */
+void	irq_install(unsigned int irq, const char *name, irq_handler_t fn);
 
 /* The handler on 8259 line `irq', or NULL. */
 irq_handler_t	irq_handler(unsigned int irq);
 
-/* First vector above the 8259's window: the local APIC's from here up. */
-#define	INTR_LOCAL_BASE		48
+/*
+ * Handle a fixed local-APIC vector: its timer, an IPI.  Acknowledged to
+ * the APIC, as every APIC vector but the spurious one is.
+ */
+void	intr_install_local(unsigned int vec, const char *name,
+	    irq_handler_t fn);
 
 /*
- * Inter-processor interrupt vectors, below the timer's 0xF0: the APIC
- * serves the highest pending vector first, but all these handlers are a
- * few microseconds long.  What bounds how long a shootdown can go
- * unanswered is pmap_tlb_poll, called from the loops that spin with
- * interrupts off, not the vector number.
+ * Take a vector from the pool (INTR_DYN_FIRST-INTR_DYN_LAST) and bind
+ * fn(arg) to it.  Returns 0 when none is left.  Edge-triggered sources
+ * only (MSI): the EOI goes to the APIC at once, with nothing to mask.
  */
-#define	INTR_VEC_TLB		0xE0	/* forget these translations       */
-#define	INTR_VEC_RESCHED	0xE1	/* look at the runqueue            */
-#define	INTR_VEC_WHERE		0xE2	/* say where you are               */
+unsigned int	intr_vector_alloc(const char *name, void (*fn)(void *),
+		    void *arg);
 
 /*
- * Install a handler for a local APIC vector (its timer, an IPI), as
- * opposed to irq_install's 8259 lines; the dispatcher acknowledges each
- * to its own chip.  A vector with no handler is ignored and acknowledged
- * to nobody, as the spurious vector requires.
+ * Give a pool vector back.  The caller has stopped its source; this waits
+ * for a handler still running on another CPU before the vector can be
+ * handed out again.  Not from that vector's own handler.
  */
-void	intr_install_local(unsigned int vec, irq_handler_t);
+void		intr_vector_free(unsigned int vec);
+
+/* How many times `vec' has been taken, on every CPU together. */
+uint64_t	intr_vector_count(unsigned int vec);
 
 /*
- * Message-signalled interrupts.  A device raises one by writing a data word
- * to an address; the write reaches a local APIC as a vector, with no 8259
- * line, no sharing and no IO APIC routing.  The vectors are a pool between
- * the 8259 window and the IPIs, each calling its own fn(arg) and
- * acknowledged to the APIC.  Edge-triggered, physical destination, fixed
- * delivery to the boot processor.
+ * The address and data word that raise `vec' as a message-signalled
+ * interrupt: fixed delivery, edge, physical destination, the boot CPU.
  */
-#define	INTR_MSI_FIRST		0x50
-#define	INTR_MSI_LAST		0xDF
-
-/* Take a vector and bind fn(arg) to it.  Returns 0 when none is left. */
-unsigned int	intr_msi_alloc(void (*fn)(void *), void *arg);
-
-/* The address and data word that raise `vec' (intr_msi_alloc's). */
 void		intr_msi_message(unsigned int vec, uint64_t *addr,
 		    uint32_t *data);
 
-/* How many times each allocated vector has fired, for diagnostics. */
-uint64_t	intr_msi_count(unsigned int vec);
+/*
+ * One line per vector that has a source or has fired: what it is, how
+ * often, how often a second.  Backs the shell's `intr'.
+ */
+void		intr_stats(void);
 
 /*
  * Resume ring 3 through a hand-built trapframe (isr.S).  Restores all 15
@@ -110,14 +157,14 @@ static inline void
 intr_enable(void)
 {
 
-	__asm__ __volatile__ ("sti");
+	__asm __volatile("sti" : : : "memory");
 }
 
 static inline void
 intr_disable(void)
 {
 
-	__asm__ __volatile__ ("cli");
+	__asm __volatile("cli" : : : "memory");
 }
 
 /*
@@ -134,11 +181,8 @@ intr_save_disable(void)
 {
 	uint64_t	rf;
 
-	__asm__ __volatile__ ("pushfq; popq %0; cli"
-	    : "=r" (rf)
-	    :
-	    : "memory");
-	return ((rf & (1u << 9)) != 0);		/* RFLAGS.IF */
+	__asm __volatile("pushfq; popq %0; cli" : "=r" (rf) : : "memory");
+	return ((rf & RFLAGS_IF) != 0);
 }
 
 static inline void
@@ -146,7 +190,9 @@ intr_restore(bool enabled)
 {
 
 	if (enabled)
-		__asm__ __volatile__ ("sti");
+		__asm __volatile("sti" : : : "memory");
 }
+
+#endif /* !__ASSEMBLER__ */
 
 #endif /* !_MACHINE_INTR_H_ */

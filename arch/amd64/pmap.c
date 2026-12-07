@@ -612,7 +612,7 @@ pmap_tlb_init(void)
 {
 
 	/* Answerable before the first CPU that could be asked is started. */
-	intr_install_local(INTR_VEC_TLB, pmap_tlb_ipi);
+	intr_install_local(INTR_VEC_TLB, "ipi-tlb", pmap_tlb_ipi);
 }
 
 /*

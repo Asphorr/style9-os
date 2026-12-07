@@ -289,8 +289,8 @@ mp_start_aps(void)
 	 * Before any AP starts: RESCHED is what later releases it from its
 	 * parking loop.
 	 */
-	intr_install_local(INTR_VEC_RESCHED, mp_resched_ipi);
-	intr_install_local(INTR_VEC_WHERE, mp_where_ipi);
+	intr_install_local(INTR_VEC_RESCHED, "ipi-resched", mp_resched_ipi);
+	intr_install_local(INTR_VEC_WHERE, "ipi-where", mp_where_ipi);
 
 	if (!lapic_present()) {
 		kprintf("mp: %u processor(s) described and no local APIC to "

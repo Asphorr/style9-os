@@ -54,6 +54,7 @@
 #include "syscall.h"
 #include "task.h"
 #include "thread.h"
+#include "trap.h"
 #include "tty.h"
 #include "uart.h"
 #include "uart_drv.h"
@@ -119,6 +120,9 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 
 	idt_init();
 	tty_puts("  [ok] idt\n");
+
+	trap_init();
+	tty_puts("  [ok] traps (#DF, NMI, #MC on stacks of their own)\n");
 
 	pic_init();
 	tty_puts("  [ok] pic (8259 remapped to 0x20/0x28)\n");
@@ -186,6 +190,10 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	 * as corruption later.
 	 */
 	pmap_tlb_selftest();
+
+	/* Every AP has its TSS by now, and the APIC can send an NMI. */
+	trap_ist_selftest();
+	trap_nmi_selftest();
 
 	kmain_memory_smoke();
 	kmain_run_tests();
@@ -493,6 +501,7 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 		ata_irq_stats();
 		disk_stats();
 		ahci_stats();
+		intr_stats();
 		kmem_stats();
 	}
 

@@ -12,7 +12,8 @@
 
 /*
  * x86_64 Interrupt Descriptor Table: 256 16-byte gates, every one an
- * interrupt gate on the matching isr.S stub.
+ * interrupt gate on the matching isr.S stub; #DF, NMI and #MC name an
+ * interrupt stack (trap.h).
  */
 
 #define	IDT_NENTRIES		256
@@ -32,5 +33,8 @@ void	idt_init(void);
 void	idt_load(void);
 void	idt_set_gate(unsigned int vec, uintptr_t handler,
 	    uint16_t selector, uint8_t ist, uint8_t attr);
+
+/* The interrupt-stack slot a vector's gate names, 0 for none. */
+unsigned int	idt_gate_ist(unsigned int vec);
 
 #endif /* !_MACHINE_IDT_H_ */
