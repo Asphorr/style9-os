@@ -18,9 +18,65 @@
 #include "pmap.h"
 #include "tty.h"
 #include "uart.h"
+#include "vgafont.h"
 
 #define	VGA_BASE	((volatile uint16_t *)0x000B8000)
 #define	VGA_CELLS	((size_t)TTY_COLS * TTY_ROWS)
+
+/*
+ * The mode.  The BIOS leaves 80x25 cells of 9x16 dots, 720x400, in its
+ * own font.  tty_init keeps mode 3's horizontal character counts and
+ * takes the rest from 640x480: 8-dot cells on the 25 MHz dot clock, so
+ * there is no ninth column to fill, and 480 lines, which are 30 rows of
+ * 16.  The font goes into plane 2, where the character generator reads
+ * it, 32 bytes a glyph of which 16 are drawn.
+ */
+#define	VGA_MISC_WRITE		0x3C2
+#define	VGA_MISC_READ		0x3CC
+#define	VGA_MISC_480		0xE3u	/* -hsync -vsync, 25 MHz, colour */
+#define	VGA_MISC_CLOCK		0x0Cu
+#define	VGA_SEQ_INDEX		0x3C4
+#define	VGA_SEQ_RESET		0x00
+#define	VGA_SEQ_CLOCKING	0x01
+#define	VGA_SEQ_CLOCKING_8DOT	0x01u
+#define	VGA_SEQ_MAP_MASK	0x02
+#define	VGA_SEQ_MEM_MODE	0x04
+#define	VGA_GC_INDEX		0x3CE
+#define	VGA_GC_READ_MAP		0x04
+#define	VGA_GC_MODE		0x05
+#define	VGA_GC_MISC		0x06
+#define	VGA_CRTC_OVERFLOW	0x07
+#define	VGA_CRTC_MAX_SCAN	0x09
+#define	VGA_CRTC_VDISP_END	0x12
+#define	VGA_AC_HPAN		0x13
+#define	VGA_FONT_BASE		((volatile uint8_t *)0x000A0000)
+#define	VGA_FONT_STRIDE		32
+
+/* A 480-line frame, mode 12h's.  0x11 drops the lock on 0-7 and retakes it. */
+static const uint8_t	vga_crtc_480[][2] = {
+	{ 0x11, 0x0C },		/* vertical retrace end, unlocked     */
+	{ 0x04, 0x54 },		/* horizontal retrace start, 8 dots   */
+	{ 0x05, 0x80 },		/* horizontal retrace end             */
+	{ 0x06, 0x0B },		/* vertical total, 525 lines          */
+	{ 0x07, 0x3E },		/* overflow: bits 8 and 9 of the rest */
+	{ 0x10, 0xEA },		/* vertical retrace start, line 490   */
+	{ 0x12, 0xDF },		/* vertical display end, line 479     */
+	{ 0x15, 0xE7 },		/* vertical blank start               */
+	{ 0x16, 0x04 },		/* vertical blank end                 */
+	{ 0x11, 0x8C },		/* locked again                       */
+};
+
+/*
+ * What the sequencer and graphics controller held before plane 2 was
+ * opened for plain planar access (vga_plane2_open), to go back to.
+ */
+struct vga_planes {
+	uint8_t	vp_map_mask;
+	uint8_t	vp_mem_mode;
+	uint8_t	vp_read_map;
+	uint8_t	vp_gc_mode;
+	uint8_t	vp_gc_misc;
+};
 
 /*
  * The hardware text cursor.  The CRT controller draws the underline at a
@@ -270,7 +326,12 @@ static void	tty_putcell(uint16_t, uint16_t, char);
 static void	tty_cursor_sync(void);
 static void	tty_cursor_program(uint16_t);
 static void	tty_cursor_show(bool);
+static void	tty_mode_install(void);
 static void	tty_palette_install(void);
+static uint8_t	vga_idx_read(uint16_t port, uint8_t index);
+static void	vga_idx_write(uint16_t port, uint8_t index, uint8_t v);
+static void	vga_plane2_open(struct vga_planes *vp);
+static void	vga_plane2_close(const struct vga_planes *vp);
 static void	tty_scroll(void);
 static void	tty_linefeed(void);
 static uint16_t	tty_cell(char);
@@ -297,7 +358,8 @@ tty_init(void)
 	tty_have_saved   = false;
 	tty_scroll_top   = 0;
 	tty_scroll_bot   = TTY_ROWS - 1;
-	/* Before the first cell is written. */
+	/* Before the first cell is written; the palette turns video on. */
+	tty_mode_install();
 	tty_palette_install();
 	csi_state        = TTY_S_GROUND;
 	tty_csi_reset();
@@ -305,8 +367,8 @@ tty_init(void)
 	tty_cursor_visible = false;
 	tty_cursor_show(true);
 	/*
-	 * 0xFFFF is no cell of an 80x25 screen, so tty_clear's move home
-	 * cannot be skipped as "already there".
+	 * 0xFFFF is no cell of the screen, so tty_clear's move home cannot
+	 * be skipped as "already there".
 	 */
 	tty_cursor_at    = 0xFFFFu;
 	tty_clear();
@@ -487,6 +549,94 @@ tty_palette_install(void)
 		outb(VGA_DAC_DATA, (uint8_t)(tty_rgb[i][1] >> 2));
 		outb(VGA_DAC_DATA, (uint8_t)(tty_rgb[i][2] >> 2));
 	}
+}
+
+/* ---- mode and font --------------------------------------------------- */
+
+static uint8_t
+vga_idx_read(uint16_t port, uint8_t index)
+{
+
+	outb(port, index);
+	return (inb((uint16_t)(port + 1)));
+}
+
+static void
+vga_idx_write(uint16_t port, uint8_t index, uint8_t v)
+{
+
+	outb(port, index);
+	outb((uint16_t)(port + 1), v);
+}
+
+/*
+ * Plane 2 at 0xA0000, read and written as plain bytes: one plane, no
+ * odd/even interleave.  Text at 0xB8000 is unreachable until close, so
+ * the caller holds the console or is the only CPU.
+ */
+static void
+vga_plane2_open(struct vga_planes *vp)
+{
+
+	vp->vp_map_mask = vga_idx_read(VGA_SEQ_INDEX, VGA_SEQ_MAP_MASK);
+	vp->vp_mem_mode = vga_idx_read(VGA_SEQ_INDEX, VGA_SEQ_MEM_MODE);
+	vp->vp_read_map = vga_idx_read(VGA_GC_INDEX, VGA_GC_READ_MAP);
+	vp->vp_gc_mode  = vga_idx_read(VGA_GC_INDEX, VGA_GC_MODE);
+	vp->vp_gc_misc  = vga_idx_read(VGA_GC_INDEX, VGA_GC_MISC);
+
+	vga_idx_write(VGA_SEQ_INDEX, VGA_SEQ_MAP_MASK, 0x04);	/* write 2  */
+	vga_idx_write(VGA_SEQ_INDEX, VGA_SEQ_MEM_MODE, 0x06);	/* linear   */
+	vga_idx_write(VGA_GC_INDEX, VGA_GC_READ_MAP, 0x02);	/* read 2   */
+	vga_idx_write(VGA_GC_INDEX, VGA_GC_MODE, 0x00);		/* no o/e   */
+	vga_idx_write(VGA_GC_INDEX, VGA_GC_MISC, 0x04);		/* 0xA0000  */
+}
+
+static void
+vga_plane2_close(const struct vga_planes *vp)
+{
+
+	vga_idx_write(VGA_GC_INDEX, VGA_GC_MISC, vp->vp_gc_misc);
+	vga_idx_write(VGA_GC_INDEX, VGA_GC_MODE, vp->vp_gc_mode);
+	vga_idx_write(VGA_GC_INDEX, VGA_GC_READ_MAP, vp->vp_read_map);
+	vga_idx_write(VGA_SEQ_INDEX, VGA_SEQ_MEM_MODE, vp->vp_mem_mode);
+	vga_idx_write(VGA_SEQ_INDEX, VGA_SEQ_MAP_MASK, vp->vp_map_mask);
+}
+
+/*
+ * 80x30 of 8x16 (see VGA_MISC_480), and the font.  Leaves video off, for
+ * tty_palette_install to turn back on.
+ */
+static void
+tty_mode_install(void)
+{
+	struct vga_planes	vp;
+	size_t			g;
+	size_t			i;
+	size_t			r;
+	uint8_t			clk;
+
+	/* The dot clock and the cell width, under a synchronous reset. */
+	vga_idx_write(VGA_SEQ_INDEX, VGA_SEQ_RESET, 0x01);
+	outb(VGA_MISC_WRITE, VGA_MISC_480);
+	clk = vga_idx_read(VGA_SEQ_INDEX, VGA_SEQ_CLOCKING);
+	vga_idx_write(VGA_SEQ_INDEX, VGA_SEQ_CLOCKING,
+	    (uint8_t)(clk | VGA_SEQ_CLOCKING_8DOT));
+	vga_idx_write(VGA_SEQ_INDEX, VGA_SEQ_RESET, 0x03);
+
+	for (i = 0; i < sizeof(vga_crtc_480) / sizeof(vga_crtc_480[0]); i++)
+		vga_idx_write(VGA_CRTC_INDEX, vga_crtc_480[i][0],
+		    vga_crtc_480[i][1]);
+
+	/* The 9-dot mode pans by 8; with 8 dots that would cut a column. */
+	ac_write(VGA_AC_HPAN, 0);
+
+	vga_plane2_open(&vp);
+	for (g = 0; g < VGAFONT_GLYPHS; g++) {
+		for (r = 0; r < VGA_FONT_STRIDE; r++)
+			VGA_FONT_BASE[g * VGA_FONT_STRIDE + r] =
+			    r < VGAFONT_HEIGHT ? vgafont[g][r] : 0;
+	}
+	vga_plane2_close(&vp);
 }
 
 /*
@@ -1151,7 +1301,7 @@ tty_selftest(void)
 	 * 4. A scroll leaves the cursor on the bottom row (tty_scroll, a
 	 *    separate path from the character one).
 	 */
-	tty_puts("\x1b[25;1H");
+	kprintf("\x1b[%u;1H", (unsigned)TTY_ROWS);
 	if (!tty_cursor_is("tty-cursor", (TTY_ROWS - 1) * TTY_COLS,
 	    "after CUP to the last row"))
 		return;
@@ -1323,7 +1473,7 @@ tty_region_selftest(void)
 	 */
 	tty_clear();
 	tty_fill_row(0, 4, 'H');
-	tty_puts("\x1b[3;25r");
+	kprintf("\x1b[3;%ur", (unsigned)TTY_ROWS);
 	tty_push(TTY_ROWS + 5);
 	if (tty_glyph_at(0, 0) != 'H' || tty_glyph_at(0, 3) != 'H') {
 		tty_puts("\x1b[r");
@@ -1529,6 +1679,78 @@ tty_colour_selftest(void)
 	    "colours, blink is off so all sixteen backgrounds are colours, "
 	    "reverse video swaps, and 256-colour and 24-bit sequences are "
 	    "consumed whole instead of read as commands\n");
+}
+
+/*
+ * Ask the card: the glyphs in plane 2, the dot width in the sequencer,
+ * the frame height and cell height in the CRTC.
+ */
+void
+tty_font_selftest(void)
+{
+	struct vga_planes	vp;
+	size_t			bad;
+	size_t			first;
+	size_t			g;
+	size_t			r;
+	unsigned int		cell_h;
+	unsigned int		lines;
+	uint8_t			clk;
+	uint8_t			got;
+	uint8_t			misc;
+	uint8_t			ov;
+
+	bad   = 0;
+	first = 0;
+	cons_enter();
+	vga_plane2_open(&vp);
+	for (g = 0; g < VGAFONT_GLYPHS; g++) {
+		for (r = 0; r < VGAFONT_HEIGHT; r++) {
+			got = VGA_FONT_BASE[g * VGA_FONT_STRIDE + r];
+			if (got != vgafont[g][r]) {
+				if (bad++ == 0)
+					first = g * VGAFONT_HEIGHT + r;
+			}
+		}
+	}
+	vga_plane2_close(&vp);
+	clk    = vga_idx_read(VGA_SEQ_INDEX, VGA_SEQ_CLOCKING);
+	misc   = inb(VGA_MISC_READ);
+	ov     = vga_idx_read(VGA_CRTC_INDEX, VGA_CRTC_OVERFLOW);
+	lines  = vga_idx_read(VGA_CRTC_INDEX, VGA_CRTC_VDISP_END);
+	cell_h = (vga_idx_read(VGA_CRTC_INDEX, VGA_CRTC_MAX_SCAN) & 0x1Fu) + 1;
+	cons_exit();
+	/* Bits 8 and 9 of the display end are in the overflow register. */
+	lines |= (unsigned int)(ov & 0x02u) << 7 |
+	    (unsigned int)(ov & 0x40u) << 3;
+	lines++;
+
+	if (bad != 0) {
+		kprintf("tty-font: FAIL %zu of %u font bytes in plane 2 read "
+		    "back wrong, the first in glyph 0x%02zx row %zu\n", bad,
+		    (unsigned)(VGAFONT_GLYPHS * VGAFONT_HEIGHT),
+		    first / VGAFONT_HEIGHT, first % VGAFONT_HEIGHT);
+		return;
+	}
+	if ((clk & VGA_SEQ_CLOCKING_8DOT) == 0 ||
+	    (misc & VGA_MISC_CLOCK) != 0) {
+		kprintf("tty-font: FAIL cells are not 8 dots on the 25 MHz "
+		    "clock (clocking mode 0x%x, misc output 0x%x)\n",
+		    (unsigned)clk, (unsigned)misc);
+		return;
+	}
+	if (cell_h != VGAFONT_HEIGHT || lines != TTY_ROWS * VGAFONT_HEIGHT) {
+		kprintf("tty-font: FAIL the CRTC shows %u lines of %u-line "
+		    "cells, not %u rows of %u\n", lines, cell_h,
+		    (unsigned)TTY_ROWS, (unsigned)VGAFONT_HEIGHT);
+		return;
+	}
+	kprintf("tty-font: PASS -- plane 2 holds the %u glyphs of the console "
+	    "font, %u bytes read back; cells are 8 dots wide on the 25 MHz "
+	    "clock, and the CRTC shows %u lines, %u rows of %u\n",
+	    (unsigned)VGAFONT_GLYPHS,
+	    (unsigned)(VGAFONT_GLYPHS * VGAFONT_HEIGHT), lines,
+	    (unsigned)TTY_ROWS, (unsigned)VGAFONT_HEIGHT);
 }
 
 void

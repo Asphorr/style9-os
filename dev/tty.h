@@ -14,14 +14,15 @@
 /*
  * Legacy VGA text-mode console.
  *
- * Memory-mapped at physical 0xB8000.  Eighty columns by twenty-five
- * rows, each cell two bytes: low = CP437 code point, high = attribute
- * (fg:4 | bg:4; blink is turned off at init).  Output is serialised per
- * write by the console lock in dev/tty.c, which is recursive per CPU.
+ * Memory-mapped at physical 0xB8000.  tty_init sets 80 columns by 30 rows
+ * of 8x16 cells, 640x480, and loads the console font (vgafont.h).  Each
+ * cell is two bytes: low = CP437 code point, high = attribute (fg:4 |
+ * bg:4; blink is turned off at init).  Output is serialised per write by
+ * the console lock in dev/tty.c, which is recursive per CPU.
  */
 
 #define	TTY_COLS		80
-#define	TTY_ROWS		25
+#define	TTY_ROWS		30
 
 #define	TTY_ATTR(fg, bg)	((uint8_t)(((bg) << 4) | ((fg) & 0x0F)))
 
@@ -84,10 +85,13 @@ void	tty_stats(void);
  *	tty_colour_selftest	the DAC holds our palette, all sixteen
  *				backgrounds are colours, and SGR handles
  *				reverse video and extended colours
+ *	tty_font_selftest	plane 2 holds the font, cells are 8 dots
+ *				wide, and the CRTC shows TTY_ROWS rows
  */
 void	tty_selftest(void);
 void	tty_wrap_selftest(void);
 void	tty_region_selftest(void);
 void	tty_colour_selftest(void);
+void	tty_font_selftest(void);
 
 #endif /* !_SYS_TTY_H_ */

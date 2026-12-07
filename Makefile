@@ -162,6 +162,7 @@ OBJS	= \
 	$(OBJDIR)/cmds.o	\
 	$(OBJDIR)/stress.o	\
 	$(OBJDIR)/tty.o		\
+	$(OBJDIR)/vgafont.o	\
 	$(OBJDIR)/dbgcon.o	\
 	$(OBJDIR)/uart.o	\
 	$(OBJDIR)/kbd.o		\
@@ -981,7 +982,20 @@ torncheck: $(HOSTTORN)
 	./$(HOSTTORN) $(DISKIMG)
 	apfsck -c $(DISKIMG) && printf 'torncheck: the image is as it was found\n'
 
+# THE CONSOLE FONT.  dev/vgafont.c is Spleen 8x16 (extern/spleen) put in code
+# page 437 order by a host tool, and it is committed: the kernel build needs
+# no host compiler, and a font is not something to regenerate on every build.
+# Run this after changing the BDF or the tool, and commit what it writes.
+BDF2CP437 = $(OBJDIR)/bdf2cp437
+VGAFONT_BDF = extern/spleen/spleen-8x16.bdf
+
+vgafont: tools/bdf2cp437.c $(VGAFONT_BDF) | $(OBJDIR)
+	$(HOSTCC) -std=c11 -O1 -Wall -Wextra -o $(BDF2CP437) tools/bdf2cp437.c
+	./$(BDF2CP437) $(VGAFONT_BDF) > dev/vgafont.c.new
+	mv dev/vgafont.c.new dev/vgafont.c
+	@printf 'vgafont: dev/vgafont.c\n'
+
 clean:
 	rm -rf $(OBJDIR) kernel.elf
 
-.PHONY: all run log disk clean hostapfs hostcheck hosttorn torncheck
+.PHONY: all run log disk clean hostapfs hostcheck hosttorn torncheck vgafont

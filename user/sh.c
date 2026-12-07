@@ -124,11 +124,13 @@ static mach_port_name_t		fg_taskport;
 #define	ESC_BAR_DIM	"\x1b[100;37m"
 
 /*
- * Rows 1-2 are the status line and its rule; rows 3-25 scroll.  Set once
- * with DECSTBM, so output from a foreground job between prompts scrolls
- * the region and cannot carry the header away.
+ * Rows 1-2 are the status line and its rule; rows 3 to SH_ROWS scroll.
+ * Set once with DECSTBM, so output from a foreground job between prompts
+ * scrolls the region and cannot carry the header away.
  */
-#define	ESC_REGION_BODY	"\x1b[3;25r"
+#define	SH_STR(x)	SH_STR1(x)
+#define	SH_STR1(x)	#x
+#define	ESC_REGION_BODY	"\x1b[3;" SH_STR(SH_ROWS) "r"
 #define	ESC_REGION_ALL	"\x1b[r"
 #define	ESC_BODY_HOME	"\x1b[3;1H"
 
@@ -378,10 +380,11 @@ fetch_stats(struct svc_stats_reply *out)
  * and emitted with one write: one syscall, one tty batch, one cursor
  * update.
  *
- * The console is TTY_COLS (80) wide (dev/tty.h) and the native ABI has
- * no window-size query, so the width is a constant here.
+ * The console is TTY_COLS by TTY_ROWS, 80 by 30 (dev/tty.h), and the
+ * native ABI has no window-size query, so both are constants here.
  */
 #define	SH_COLS		80
+#define	SH_ROWS		30
 
 #define	PANEL_LEFT	2
 #define	PANEL_W		76
@@ -1187,7 +1190,7 @@ builtin_about(void)
  */
 
 #define	PAGER_MAX_LINES		4096
-#define	PAGER_SCREEN_ROWS	22
+#define	PAGER_SCREEN_ROWS	(SH_ROWS - 3)	/* less both edges, and one */
 
 static uint32_t	pager_line_off[PAGER_MAX_LINES];
 static uint32_t	pager_line_len[PAGER_MAX_LINES];
@@ -2156,9 +2159,10 @@ main(void)
 	fetch_progs();
 
 	/*
-	 * Claim the screen: erase it, make rows 3-25 the scrolling region
-	 * and start inside it.  Everything from here on, spawned programs
-	 * included, lives in the region; rows 1-2 are paint_status_bar's.
+	 * Claim the screen: erase it, make rows 3 to SH_ROWS the scrolling
+	 * region and start inside it.  Everything from here on, spawned
+	 * programs included, lives in the region; rows 1-2 are
+	 * paint_status_bar's.
 	 */
 	puts(ESC_CLR_SCR);
 	puts(ESC_REGION_BODY);
