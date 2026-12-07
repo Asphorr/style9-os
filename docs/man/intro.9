@@ -33,8 +33,18 @@ PVH note + Multiboot 2 header in
 .Pa arch/amd64/boot.S ;
 identity-maps the low 1 GiB with 2 MiB huge pages and trampolines into
 long mode.
+.It Sy cpu
+One pass over CPUID at boot into a feature table, checked against what
+the kernel needs and, on each application processor, against the boot
+one.
 .It Sy traps
-48-vector IDT, trap-frame dispatcher, symbolicated panic on exception.
+256-vector IDT; exceptions claimed through
+.Fn trap_install ;
+#DF, NMI and #MC on stacks of their own; symbolicated panic on
+exception.
+.It Sy irqs
+One record per vector: 8259 lines, an MSI pool, the IPIs and the APIC
+timer, each named and counted.
 .It Sy memory
 .Xr pmm 9
 .Pq bitmap page allocator ,
