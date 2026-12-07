@@ -216,6 +216,50 @@ static bool		csi_have_param;	/* current slot has digits */
 static bool		csi_private;	/* leading '?' DEC-private */
 
 /*
+ * Two voices share the screen: the kernel's (kprintf, tty_puts) and a
+ * program's (tty_user_begin).  Each has its own attribute and escape
+ * state, so a program's colour does not tint a kernel line printed in the
+ * middle of its output, nor a half-sent sequence swallow one.  The
+ * variables above belong to the voice speaking; the other waits here.
+ * The cursor, the margins and the cells are the screen's, and shared.
+ */
+struct tty_voice {
+	uint16_t	tv_params[TTY_CSI_MAX_PARAMS];
+	enum tty_state	tv_state;
+	uint8_t		tv_attr;
+	uint8_t		tv_nparam;
+	bool		tv_have_param;
+	bool		tv_private;
+};
+
+static struct tty_voice	tty_parked;		/* (cons) */
+static uint32_t		tty_user_depth;		/* (cons) a program speaks */
+
+/*
+ * Kernel lines are painted as they are printed, like a log: a lowercase
+ * "subsystem:" tag at the start of a row, the words PASS and FAIL, and
+ * the markers "[ok]" and "[--]".  Only cells still in the default
+ * attribute change, so a colour the kernel set on purpose wins.  The
+ * painter looks back at cells already written, by offset; a scroll moves
+ * them, so a scroll makes it forget.
+ */
+#define	KP_TAG_MAX		20
+#define	KP_WIN			5
+
+#define	KP_FG_TAG		TTY_CYAN
+#define	KP_FG_PASS		TTY_LIGHT_GREEN
+#define	KP_FG_FAIL		TTY_LIGHT_RED
+#define	KP_FG_SKIP		TTY_BROWN
+#define	KP_FG_BRACKET		TTY_DARK_GRAY
+
+static size_t	kp_tag_at;		/* (cons) the tag's first cell      */
+static size_t	kp_win_at[KP_WIN];	/* (cons) cells of kp_win          */
+static uint8_t	kp_tag_len;		/* (cons) 0: no tag under way      */
+static uint8_t	kp_win_n;		/* (cons)                          */
+static char	kp_win[KP_WIN];		/* (cons) last printables, in order */
+static bool	kp_fresh;		/* (cons) a row starts at the next  */
+
+/*
  * The console lock.  The unit of exclusion is a write, not a character,
  * so that lines from different CPUs do not interleave byte by byte.
  * kprintf brackets a run and calls tty_putc for every byte inside it, and
@@ -328,6 +372,11 @@ static void	tty_cursor_program(uint16_t);
 static void	tty_cursor_show(bool);
 static void	tty_mode_install(void);
 static void	tty_palette_install(void);
+static void	tty_voice_enter(void);
+static void	tty_voice_leave(void);
+static void	tty_voice_swap(void);
+static void	tty_kpaint(char ch, size_t off);
+static void	tty_kpaint_forget(void);
 static uint8_t	vga_idx_read(uint16_t port, uint8_t index);
 static void	vga_idx_write(uint16_t port, uint8_t index, uint8_t v);
 static void	vga_plane2_open(struct vga_planes *vp);
@@ -346,6 +395,7 @@ static uint16_t	clamp_u16(int v, int lo, int hi);
 void
 tty_init(void)
 {
+	size_t	i;
 
 	tty_attr_default = TTY_ATTR(TTY_LIGHT_GRAY, TTY_BLACK);
 	tty_attr         = tty_attr_default;
@@ -363,6 +413,16 @@ tty_init(void)
 	tty_palette_install();
 	csi_state        = TTY_S_GROUND;
 	tty_csi_reset();
+
+	for (i = 0; i < TTY_CSI_MAX_PARAMS; i++)
+		tty_parked.tv_params[i] = 0;
+	tty_parked.tv_state      = TTY_S_GROUND;
+	tty_parked.tv_attr       = tty_attr_default;
+	tty_parked.tv_nparam     = 0;
+	tty_parked.tv_have_param = false;
+	tty_parked.tv_private    = false;
+	tty_user_depth           = 0;
+	tty_kpaint_forget();
 	/* Force the write, whatever the firmware left in the register. */
 	tty_cursor_visible = false;
 	tty_cursor_show(true);
@@ -387,6 +447,7 @@ tty_clear(void)
 	tty_col = 0;
 	tty_row = 0;
 	tty_wrap_pending = false;
+	tty_kpaint_forget();
 	tty_cursor_sync();
 }
 
@@ -491,6 +552,180 @@ tty_batch_end(void)
 		tty_cursor_program((uint16_t)((size_t)tty_row * TTY_COLS +
 		    tty_col));
 	cons_exit();
+}
+
+/* ---- voices ---------------------------------------------------------- */
+
+void
+tty_user_begin(void)
+{
+
+	tty_batch_begin();
+	tty_voice_enter();
+}
+
+void
+tty_user_end(void)
+{
+
+	tty_voice_leave();
+	tty_batch_end();
+}
+
+/* The program's voice in, the kernel's parked; nested entries count. */
+static void
+tty_voice_enter(void)
+{
+
+	if (tty_user_depth++ == 0) {
+		tty_voice_swap();
+		tty_kpaint_forget();
+	}
+}
+
+static void
+tty_voice_leave(void)
+{
+
+	KASSERT(tty_user_depth > 0, "tty_voice_leave: no program speaking");
+	if (--tty_user_depth == 0) {
+		tty_voice_swap();
+		tty_kpaint_forget();
+	}
+}
+
+static void
+tty_voice_swap(void)
+{
+	size_t		i;
+	enum tty_state	s;
+	uint16_t	p;
+	uint8_t		a;
+	uint8_t		n;
+	bool		hp;
+	bool		pv;
+
+	for (i = 0; i < TTY_CSI_MAX_PARAMS; i++) {
+		p = csi_params[i];
+		csi_params[i] = tty_parked.tv_params[i];
+		tty_parked.tv_params[i] = p;
+	}
+	s = csi_state;
+	csi_state = tty_parked.tv_state;
+	tty_parked.tv_state = s;
+	a = tty_attr;
+	tty_attr = tty_parked.tv_attr;
+	tty_parked.tv_attr = a;
+	n = csi_nparam;
+	csi_nparam = tty_parked.tv_nparam;
+	tty_parked.tv_nparam = n;
+	hp = csi_have_param;
+	csi_have_param = tty_parked.tv_have_param;
+	tty_parked.tv_have_param = hp;
+	pv = csi_private;
+	csi_private = tty_parked.tv_private;
+	tty_parked.tv_private = pv;
+}
+
+/* ---- painting kernel lines ------------------------------------------- */
+
+static void
+tty_kpaint_forget(void)
+{
+
+	kp_tag_len = 0;
+	kp_win_n   = 0;
+	kp_fresh   = true;
+}
+
+/* Recolour cells lo..hi that still have the default attribute. */
+static void
+tty_kpaint_cells(size_t lo, size_t hi, uint8_t fg)
+{
+	size_t		i;
+	uint16_t	c;
+
+	for (i = lo; i <= hi && i < VGA_CELLS; i++) {
+		c = VGA_BASE[i];
+		if ((uint8_t)(c >> 8) == tty_attr_default)
+			VGA_BASE[i] = (uint16_t)((c & 0xF0FFu) |
+			    ((uint16_t)fg << 8));
+	}
+}
+
+static bool
+tty_kpaint_alnum(char c)
+{
+
+	return ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	    (c >= '0' && c <= '9'));
+}
+
+/*
+ * A kernel printable `ch' just went to cell `off'.  Tag: lowercase letter
+ * in column 0, then letters, digits, '-', '_', '.' or '/', then ':'.
+ * Words: the last four printables in adjacent cells, not preceded by a
+ * letter or digit.
+ */
+static void
+tty_kpaint(char ch, size_t off)
+{
+	const char	*w;
+	size_t		 at;
+	uint8_t		 i;
+	bool		 alone;
+
+	if (kp_fresh) {
+		kp_fresh = false;
+		kp_tag_len = 0;
+		if (off % TTY_COLS == 0 && ch >= 'a' && ch <= 'z') {
+			kp_tag_at  = off;
+			kp_tag_len = 1;
+		}
+	} else if (kp_tag_len != 0) {
+		if (ch == ':') {
+			tty_kpaint_cells(kp_tag_at, off, KP_FG_TAG);
+			kp_tag_len = 0;
+		} else if (kp_tag_len < KP_TAG_MAX && (tty_kpaint_alnum(ch) ||
+		    ch == '-' || ch == '_' || ch == '.' || ch == '/'))
+			kp_tag_len++;
+		else
+			kp_tag_len = 0;
+	}
+
+	if (kp_win_n == KP_WIN) {
+		for (i = 1; i < KP_WIN; i++) {
+			kp_win[i - 1]    = kp_win[i];
+			kp_win_at[i - 1] = kp_win_at[i];
+		}
+		kp_win_n--;
+	}
+	kp_win[kp_win_n]    = ch;
+	kp_win_at[kp_win_n] = off;
+	kp_win_n++;
+	if (kp_win_n < 4)
+		return;
+
+	w  = &kp_win[kp_win_n - 4];
+	at = kp_win_at[kp_win_n - 4];
+	for (i = 1; i < 4; i++) {
+		if (kp_win_at[kp_win_n - 4 + i] != at + i)
+			return;		/* the cursor moved in between */
+	}
+	alone = kp_win_n == 4 || !tty_kpaint_alnum(kp_win[kp_win_n - 5]);
+	if (!alone)
+		return;
+	if (w[0] == 'P' && w[1] == 'A' && w[2] == 'S' && w[3] == 'S')
+		tty_kpaint_cells(at, at + 3, KP_FG_PASS);
+	else if (w[0] == 'F' && w[1] == 'A' && w[2] == 'I' && w[3] == 'L')
+		tty_kpaint_cells(at, at + 3, KP_FG_FAIL);
+	else if (w[0] == '[' && w[3] == ']' &&
+	    ((w[1] == 'o' && w[2] == 'k') || (w[1] == '-' && w[2] == '-'))) {
+		tty_kpaint_cells(at, at, KP_FG_BRACKET);
+		tty_kpaint_cells(at + 1, at + 2,
+		    w[1] == 'o' ? KP_FG_PASS : KP_FG_SKIP);
+		tty_kpaint_cells(at + 3, at + 3, KP_FG_BRACKET);
+	}
 }
 
 /* ---- palette --------------------------------------------------------- */
@@ -840,10 +1075,14 @@ tty_ground_put(char ch)
 		tty_wrap_pending = false;
 		tty_col = 0;
 		tty_linefeed();
+		kp_fresh = true;
+		kp_win_n = 0;
 		break;
 	case '\r':
 		tty_wrap_pending = false;
 		tty_col = 0;
+		kp_fresh = true;
+		kp_win_n = 0;
 		break;
 	case '\t':
 		/*
@@ -873,6 +1112,9 @@ tty_ground_put(char ch)
 				tty_linefeed();
 			}
 			tty_putcell(tty_col, tty_row, ch);
+			if (tty_user_depth == 0)
+				tty_kpaint(ch,
+				    (size_t)tty_row * TTY_COLS + tty_col);
 			if (tty_col + 1 >= TTY_COLS)
 				tty_wrap_pending = true;
 			else
@@ -1753,6 +1995,95 @@ tty_font_selftest(void)
 	    (unsigned)TTY_ROWS, (unsigned)VGAFONT_HEIGHT);
 }
 
+/*
+ * Feed the blitter in one voice, without the serial and debugcon mirrors:
+ * the probes below print the words the boot log is graded by.
+ */
+static void
+tty_blit(bool user, const char *s)
+{
+
+	tty_batch_begin();
+	if (user)
+		tty_voice_enter();
+	while (*s != '\0')
+		tty_putc_vga(*s++);
+	if (user)
+		tty_voice_leave();
+	tty_cursor_sync();
+	tty_batch_end();
+}
+
+static bool
+tty_fg_is(uint16_t row, uint16_t col, uint8_t fg, const char *what)
+{
+	uint8_t	got;
+
+	got = (uint8_t)(tty_attr_at(row, col) & 0x0Fu);
+	if (got == fg)
+		return (true);
+	tty_clear();
+	kprintf("tty-voice: FAIL %s: colour %u at row %u column %u, not %u\n",
+	    what, (unsigned)got, (unsigned)row, (unsigned)col, (unsigned)fg);
+	return (false);
+}
+
+void
+tty_voice_selftest(void)
+{
+	uint8_t	dfg;
+
+	dfg = (uint8_t)(tty_attr_default & 0x0Fu);
+	tty_clear();
+
+	/* 1. A program's colour, around a kernel line printed inside it. */
+	tty_blit(true, "\x1b[31mA");
+	tty_blit(false, "B");
+	tty_blit(true, "C\x1b[0m");
+	if (!tty_fg_is(0, 0, TTY_RED, "the program's red") ||
+	    !tty_fg_is(0, 1, dfg, "a kernel character amid red output") ||
+	    !tty_fg_is(0, 2, TTY_RED, "the program's red after the kernel"))
+		return;
+
+	/* 2. A half-sent escape: the kernel's 'k' is a character, not a 2. */
+	tty_blit(false, "\x1b[2;1H");
+	tty_blit(true, "\x1b[3");
+	tty_blit(false, "k");
+	tty_blit(true, "2mz\x1b[0m");
+	if (tty_glyph_at(1, 0) != 'k') {
+		tty_clear();
+		kprintf("tty-voice: FAIL a kernel character inside a program's "
+		    "escape sequence was eaten by it\n");
+		return;
+	}
+	if (!tty_fg_is(1, 1, TTY_GREEN, "the program's sequence finished"))
+		return;
+
+	/* 3. Kernel lines painted, a program's and a chosen colour not. */
+	tty_blit(false, "\x1b[4;1Hprobe-1: PASS\n  [ok] x [--] y\nprobe: FAIL");
+	tty_blit(true, "\x1b[8;1Hprobe: PASS");
+	tty_set_attr(TTY_ATTR(TTY_YELLOW, TTY_BLACK));
+	tty_blit(false, "\x1b[9;1Hprobe: x");
+	tty_set_attr(tty_attr_default);
+	if (!tty_fg_is(3, 0, KP_FG_TAG, "a kernel tag") ||
+	    !tty_fg_is(3, 7, KP_FG_TAG, "a kernel tag's colon") ||
+	    !tty_fg_is(3, 9, KP_FG_PASS, "a kernel pass") ||
+	    !tty_fg_is(4, 2, KP_FG_BRACKET, "an [ok] bracket") ||
+	    !tty_fg_is(4, 3, KP_FG_PASS, "an [ok]") ||
+	    !tty_fg_is(4, 10, KP_FG_SKIP, "a [--]") ||
+	    !tty_fg_is(5, 8, KP_FG_FAIL, "a kernel fail") ||
+	    !tty_fg_is(7, 0, dfg, "a program's line") ||
+	    !tty_fg_is(7, 7, dfg, "a program's verdict") ||
+	    !tty_fg_is(8, 0, TTY_YELLOW, "a colour the kernel chose"))
+		return;
+
+	tty_clear();
+	kprintf("tty-voice: PASS -- a program's colour and a half-sent escape "
+	    "survived kernel output printed inside them; kernel lines got "
+	    "their tag and verdicts painted, a program's line and a colour "
+	    "the kernel chose did not\n");
+}
+
 void
 tty_puts(const char *s)
 {
@@ -1801,6 +2132,10 @@ tty_scroll(void)
 		VGA_BASE[i] = blank;
 
 	tty_row = tty_scroll_bot;
+
+	/* The painter's offsets name cells that just moved. */
+	kp_tag_len = 0;
+	kp_win_n   = 0;
 }
 
 /*

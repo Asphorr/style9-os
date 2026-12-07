@@ -315,11 +315,14 @@ syscall_console_write(const char *buf, size_t len)
 		scratch[i] = buf[i];
 	smap_user_access_end();
 
-	/* One batch, so the cursor moves once, not across every column. */
-	tty_batch_begin();
+	/*
+	 * One batch, so the cursor moves once, not across every column; and
+	 * in the program's voice, with its own colours.
+	 */
+	tty_user_begin();
 	for (i = 0; i < len; i++)
 		tty_putc(scratch[i]);
-	tty_batch_end();
+	tty_user_end();
 
 	return ((long)len);
 }

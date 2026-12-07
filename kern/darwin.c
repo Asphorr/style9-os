@@ -1119,8 +1119,22 @@ darwin_cons_deliver_locked(void)
  * (&darwin_cons_head) outside the lock.  The console keeps no thread
  * pointer, so a dying reader leaves nothing to clean up.
  */
+static bool	darwin_cons_discipline_locked(char c, bool *intr_out);
+
 static bool
 darwin_cons_input_locked(char c, bool *intr_out)
+{
+	bool	owed;
+
+	/* The echo is the program's terminal, in the program's colours. */
+	tty_user_begin();
+	owed = darwin_cons_discipline_locked(c, intr_out);
+	tty_user_end();
+	return (owed);
+}
+
+static bool
+darwin_cons_discipline_locked(char c, bool *intr_out)
 {
 	struct darwin_termios	*tio;
 

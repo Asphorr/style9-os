@@ -69,6 +69,16 @@ uint16_t	tty_cursor_hw(void);
 void	tty_batch_begin(void);
 void	tty_batch_end(void);
 
+/*
+ * A run of output on a program's behalf (write(2), the line discipline's
+ * echo), bracketed as tty_batch_begin/end are.  Inside it the program's
+ * own attribute and escape state apply; outside it the kernel's, and
+ * kernel lines are painted as a log: a leading "subsystem:" tag, PASS,
+ * FAIL, "[ok]" and "[--]" each in their colour.  Nesting is counted.
+ */
+void	tty_user_begin(void);
+void	tty_user_end(void);
+
 /* Print characters, writes, cursor programmings and console waits. */
 void	tty_stats(void);
 
@@ -87,11 +97,14 @@ void	tty_stats(void);
  *				reverse video and extended colours
  *	tty_font_selftest	plane 2 holds the font, cells are 8 dots
  *				wide, and the CRTC shows TTY_ROWS rows
+ *	tty_voice_selftest	a program's colours and half-sent escape
+ *				stay its own; kernel lines are painted
  */
 void	tty_selftest(void);
 void	tty_wrap_selftest(void);
 void	tty_region_selftest(void);
 void	tty_colour_selftest(void);
 void	tty_font_selftest(void);
+void	tty_voice_selftest(void);
 
 #endif /* !_SYS_TTY_H_ */
