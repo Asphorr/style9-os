@@ -108,6 +108,7 @@ gdt_set_tss(uint64_t *g, uint64_t base, uint32_t limit)
 void
 gdt_init_cpu(void)
 {
+	uint64_t	top;
 	unsigned int	me;
 	unsigned int	k;
 
@@ -115,9 +116,12 @@ gdt_init_cpu(void)
 
 	tss[me].rsp0 = 0;
 	tss[me].io_map_base = sizeof(struct tss);
-	for (k = 0; k < IST_COUNT; k++)
-		tss[me].ist[k] = (uint64_t)(uintptr_t)&ist_stack[me][k][0] +
-		    IST_STACK_SIZE;
+	for (k = 0; k < IST_COUNT; k++) {
+		top = (uint64_t)(uintptr_t)&ist_stack[me][k][0] +
+		    IST_STACK_SIZE - IST_TOP_RESERVE;
+		*(struct cpu **)(uintptr_t)top = &cpus[me];
+		tss[me].ist[k] = top;
+	}
 
 	gdt_fill_flat(gdt[me]);
 	gdt_set_tss(gdt[me], (uint64_t)(uintptr_t)&tss[me],

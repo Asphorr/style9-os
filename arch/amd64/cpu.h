@@ -19,17 +19,20 @@
  * Loading a segment register zeroes its base.  In long mode the %fs/%gs
  * base lives only in the MSR, and `movw %ax, %gs' loads the descriptor's
  * base, zero for every flat descriptor here -- so a stray %gs reload points
- * this CPU's block at physical page zero.  Nothing may reload %gs once the
- * base is set.
+ * this CPU's block at physical page zero.  The kernel never reloads %gs.
  *
- * Ring 3 shares the base, for now.  A Darwin binary reaches its TLS
- * through %gs, so a real Darwin kernel keeps the user base in the register
- * and the kernel's in IA32_KERNEL_GS_BASE, exchanging them with SWAPGS on
- * every entry and exit.  Nothing in ring 3 uses %gs yet, so no entry path
- * swaps.  The day a thread wants TLS, swapgs goes into syscall_entry,
- * isr_common and their return paths -- and into the NMI/#DF paths only
- * with the CS check that keeps a nested entry from swapping twice.  Until
- * then a ring-3 %gs reference faults.
+ * Ring 3 can: the load is unprivileged.  So ring 3 has a base of its own,
+ * and the kernel's is in the register only while the kernel runs.  In ring
+ * 3 the kernel's waits in IA32_KERNEL_GS_BASE, and SWAPGS exchanges the two
+ * on every entry and exit: syscall_entry, isr_common and isr_return, and
+ * usermode_enter.  NMI, #DF and #MC ask the MSR which one is live
+ * (isr_paranoid), since they can land on either side of a SWAPGS with CS
+ * already the kernel's.
+ *
+ * The user's base is not saved per thread: every descriptor ring 3 can
+ * load has base zero and WRGSBASE is off, so it is zero for every thread.
+ * The day a thread wants TLS through %gs (a Darwin binary does), the
+ * switch saves and restores IA32_KERNEL_GS_BASE.
  */
 
 /*

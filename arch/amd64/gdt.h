@@ -63,8 +63,9 @@ void	tss_set_rsp0(uint64_t rsp);
 
 /*
  * The interrupt stacks (trap.h's IST slots, 1-based): what a CPU's TSS
- * holds for `slot', and where that CPU's stack for it lies.  Zero for a
- * slot or CPU out of range.
+ * holds for `slot' -- IST_TOP_RESERVE below the top, where the CPU's
+ * per-CPU block is kept -- and where that CPU's stack for it lies.  Zero
+ * for a slot or CPU out of range.
  */
 uint64_t	tss_ist(unsigned int cpu, unsigned int slot);
 void		gdt_ist_range(unsigned int cpu, unsigned int slot,

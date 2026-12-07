@@ -205,7 +205,12 @@ _Static_assert(sizeof(struct darwin_pollfd) == 8, "pollfd is 8 bytes");
  * actions, and return-to-user delivery are in kern/darwin.c.
  */
 #define	DARWIN_SIGINT	2	/* interrupt (Ctrl-C)        -- default terminate */
+#define	DARWIN_SIGILL	4	/* #UD, #NM                  -- the fault's status */
+#define	DARWIN_SIGTRAP	5	/* #DB, #BP                  -- the fault's status */
+#define	DARWIN_SIGFPE	8	/* #DE, #MF, #XM             -- the fault's status */
 #define	DARWIN_SIGKILL	9	/* uncatchable kill          -- always terminate  */
+#define	DARWIN_SIGBUS	10	/* #AC                       -- the fault's status */
+#define	DARWIN_SIGSEGV	11	/* any other fault           -- the fault's status */
 #define	DARWIN_SIGPIPE	13	/* write to reader-less pipe -- default terminate */
 #define	DARWIN_SIGTERM	15	/* termination request       -- default terminate */
 #define	DARWIN_SIGCHLD	20	/* child exited/stopped      -- default ignore    */

@@ -203,6 +203,10 @@ extern uint8_t	_binary_randprobe_macho_end[];
 extern uint8_t	_binary_forkprobe_macho_start[];
 extern uint8_t	_binary_forkprobe_macho_end[];
 
+/* archprobe: hands the kernel bad returns to ring 3. */
+extern uint8_t	_binary_archprobe_macho_start[];
+extern uint8_t	_binary_archprobe_macho_end[];
+
 /* heapprobe: probes libSystem's malloc. */
 extern uint8_t	_binary_heapprobe_macho_start[];
 extern uint8_t	_binary_heapprobe_macho_end[];
@@ -412,6 +416,8 @@ progreg_init(void)
 	    _binary_randprobe_macho_start, _binary_randprobe_macho_end);
 	register_one("forkprobe",
 	    _binary_forkprobe_macho_start, _binary_forkprobe_macho_end);
+	register_one("archprobe",
+	    _binary_archprobe_macho_start, _binary_archprobe_macho_end);
 	register_one("heapprobe",
 	    _binary_heapprobe_macho_start, _binary_heapprobe_macho_end);
 	register_one("ttyprobe",

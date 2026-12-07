@@ -29,6 +29,18 @@
 #include "tty.h"
 #include "vm.h"
 
+/*
+ * RFLAGS bits SYSCALL clears on entry; the user's come back with SYSRET.
+ * IF: the kernel runs with interrupts off.  DF: the ABI's string
+ * direction.  TF: else the first kernel instruction single-steps, its #DB
+ * taken on the user's stack, since nothing has switched it yet.  AC: else
+ * SMAP is off for the whole call.  NT and IOPL: so no IRET in the kernel
+ * sees state ring 3 chose.
+ */
+#define	SYSCALL_RFLAGS_MASK						\
+	(RFLAGS_IF | RFLAGS_DF | RFLAGS_TF | RFLAGS_AC | RFLAGS_NT |	\
+	RFLAGS_IOPL)
+
 extern void	syscall_entry(void);
 
 static long	sys_print(const char *buf, size_t len);
@@ -93,8 +105,8 @@ static bool	user_range_ok(uint64_t addr, size_t len);
  *	[63:48]	user selector base -- CPU loads CS=that+16, SS=+8 on
  *		SYSRETQ (64-bit).  We set 0x18 so CS=0x28|3, SS=0x20|3.
  *
- * LSTAR is the 64-bit entry RIP.  FMASK clears IF and DF on entry.
- * All four registers are per-CPU; see syscall.h.
+ * LSTAR is the 64-bit entry RIP; FMASK is SYSCALL_RFLAGS_MASK.  All four
+ * registers are per-CPU; see syscall.h.
  */
 void
 syscall_init_cpu(void)
@@ -108,7 +120,7 @@ syscall_init_cpu(void)
 	wrmsr(MSR_STAR, star);
 
 	wrmsr(MSR_LSTAR, (uint64_t)(uintptr_t)&syscall_entry);
-	wrmsr(MSR_FMASK, RFLAGS_IF | RFLAGS_DF);
+	wrmsr(MSR_FMASK, SYSCALL_RFLAGS_MASK);
 }
 
 void

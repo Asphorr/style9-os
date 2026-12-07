@@ -44,6 +44,7 @@ cpu_bsp_init(void)
 {
 
 	wrmsr(MSR_GS_BASE, (uint64_t)(uintptr_t)&cpus[0]);
+	wrmsr(MSR_KERNEL_GS_BASE, 0);	/* ring 3's, swapped in on exit */
 	cpu_identify();
 
 	/*

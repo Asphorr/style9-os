@@ -389,6 +389,7 @@ ap_entry(struct cpu *cp)
 {
 
 	wrmsr(MSR_GS_BASE, (uint64_t)(uintptr_t)cp);
+	wrmsr(MSR_KERNEL_GS_BASE, 0);	/* ring 3's, swapped in on exit */
 
 	/*
 	 * Its own GDT and above all its own TSS, which holds the stack a ring

@@ -28,8 +28,8 @@
 
 /*
  * IA32_GS_BASE, and its shadow IA32_KERNEL_GS_BASE that SWAPGS exchanges
- * with it.  The kernel writes the first and leaves the second alone; see
- * machine/cpu.h for why, and for what changes when ring 3 wants %gs.
+ * with it: the kernel's per-CPU block in one, ring 3's base in the other,
+ * which is which depending on the ring (machine/cpu.h).
  */
 #define	MSR_GS_BASE		0xC0000101
 #define	MSR_KERNEL_GS_BASE	0xC0000102

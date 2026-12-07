@@ -13,40 +13,86 @@
  * isr_common, which saves the 15 GPRs and calls intr_dispatch with the
  * trapframe in %rdi.  isr_table, at the bottom, maps vector to stub for
  * idt_init.
+ *
+ * The GS base is the user's in ring 3 and the kernel's in ring 0 (cpu.h),
+ * so isr_common swaps it on the way in from ring 3 and isr_return on the
+ * way back.  NMI, #DF and #MC go to isr_paranoid instead: they can land
+ * between SYSCALL and its SWAPGS, or between the SWAPGS and the SYSRET or
+ * IRETQ, where CS says kernel and the base is the user's.
  */
+
+#include "intr.h"
+#include "msr.h"
 
 	.section .text
 	.code64
 
-	.macro ISR_NOERR n
+	.macro ISR_NOERR n, entry=isr_common
 	.globl	isr_\n
 	.type	isr_\n, @function
 isr_\n:
 	pushq	$0
 	pushq	$\n
-	jmp	isr_common
+	jmp	\entry
 	.size	isr_\n, . - isr_\n
 	.endm
 
-	.macro ISR_ERR n
+	.macro ISR_ERR n, entry=isr_common
 	.globl	isr_\n
 	.type	isr_\n, @function
 isr_\n:
 	pushq	$\n
-	jmp	isr_common
+	jmp	\entry
 	.size	isr_\n, . - isr_\n
+	.endm
+
+	/* The 15 GPRs, pushed r15 last so struct trapframe starts there. */
+	.macro PUSH_GPRS
+	pushq	%rax
+	pushq	%rcx
+	pushq	%rdx
+	pushq	%rbx
+	pushq	%rbp
+	pushq	%rsi
+	pushq	%rdi
+	pushq	%r8
+	pushq	%r9
+	pushq	%r10
+	pushq	%r11
+	pushq	%r12
+	pushq	%r13
+	pushq	%r14
+	pushq	%r15
+	.endm
+
+	.macro POP_GPRS
+	popq	%r15
+	popq	%r14
+	popq	%r13
+	popq	%r12
+	popq	%r11
+	popq	%r10
+	popq	%r9
+	popq	%r8
+	popq	%rdi
+	popq	%rsi
+	popq	%rbp
+	popq	%rbx
+	popq	%rdx
+	popq	%rcx
+	popq	%rax
 	.endm
 
 /* Vectors 0-31: CPU exceptions.  #DF/#TS/#NP/#SS/#GP/#PF/#AC push err. */
 ISR_NOERR 0
 ISR_NOERR 1
-ISR_NOERR 2
+ISR_NOERR 2, isr_paranoid
 ISR_NOERR 3
 ISR_NOERR 4
 ISR_NOERR 5
 ISR_NOERR 6
 ISR_NOERR 7
-ISR_ERR   8
+ISR_ERR   8, isr_paranoid
 ISR_NOERR 9
 ISR_ERR   10
 ISR_ERR   11
@@ -56,7 +102,7 @@ ISR_ERR   14
 ISR_NOERR 15
 ISR_NOERR 16
 ISR_ERR   17
-ISR_NOERR 18
+ISR_NOERR 18, isr_paranoid
 ISR_NOERR 19
 ISR_NOERR 20
 ISR_NOERR 21
@@ -123,21 +169,11 @@ ISR_NOERR 47
 	.globl	isr_common
 	.type	isr_common, @function
 isr_common:
-	pushq	%rax
-	pushq	%rcx
-	pushq	%rdx
-	pushq	%rbx
-	pushq	%rbp
-	pushq	%rsi
-	pushq	%rdi
-	pushq	%r8
-	pushq	%r9
-	pushq	%r10
-	pushq	%r11
-	pushq	%r12
-	pushq	%r13
-	pushq	%r14
-	pushq	%r15
+	testb	$3, 24(%rsp)			/* from ring 3: its GS base */
+	jz	1f
+	swapgs
+1:
+	PUSH_GPRS
 
 	cld
 	movq	%rsp, %rdi			/* arg = struct trapframe * */
@@ -146,29 +182,76 @@ isr_common:
 	/*
 	 * Restore-and-resume tail, global so trapframe_iretq can enter it
 	 * with a hand-built trapframe instead of duplicating the pop order.
+	 *
+	 * A frame bound for ring 3 must name a RIP and RSP in the user half:
+	 * the kernel writes some (signal delivery, sigreturn), and an IRETQ
+	 * that faults faults in ring 0, with the user's GS base already
+	 * swapped in.  %rax is free until its pop.
 	 */
 	.globl	isr_return
 	.type	isr_return, @function
 isr_return:
-	popq	%r15
-	popq	%r14
-	popq	%r13
-	popq	%r12
-	popq	%r11
-	popq	%r10
-	popq	%r9
-	popq	%r8
-	popq	%rdi
-	popq	%rsi
-	popq	%rbp
-	popq	%rbx
-	popq	%rdx
-	popq	%rcx
-	popq	%rax
+	testb	$3, TF_CS(%rsp)
+	jz	1f
+	movq	TF_RIP(%rsp), %rax
+	shrq	$47, %rax
+	jnz	isr_return_bad
+	movq	TF_RSP(%rsp), %rax
+	shrq	$47, %rax
+	jnz	isr_return_bad
+1:
+	POP_GPRS
 
 	addq	$16, %rsp			/* discard trapno + err     */
+	testb	$3, 8(%rsp)			/* to ring 3: its GS base   */
+	jz	2f
+	swapgs
+2:
 	iretq
+
+isr_return_bad:
+	movq	%rsp, %rdi
+	call	trap_return_refused		/* retires the thread */
+	ud2
 	.size	isr_common, . - isr_common
+
+/*
+ * NMI, #DF and #MC, on their own stacks (trap.h).  Whose GS base is live
+ * is asked of the MSR, not inferred from CS: it is compared with the
+ * per-CPU block gdt_init_cpu left just above this stack's frame, and if
+ * they differ the base is swapped for the handler and swapped back after.
+ * %rbx, callee-saved, carries the answer across the call; its own value
+ * is in the frame.  Nothing here returns to ring 3 through isr_return:
+ * these vectors owe the thread nothing (trap_dispatch), and the frame
+ * they resume is the one the CPU built.
+ */
+	.globl	isr_paranoid
+	.type	isr_paranoid, @function
+isr_paranoid:
+	PUSH_GPRS
+	cld
+
+	movl	$MSR_GS_BASE, %ecx
+	rdmsr
+	shlq	$32, %rdx
+	orq	%rax, %rdx
+	xorl	%ebx, %ebx
+	cmpq	TF_SIZE(%rsp), %rdx
+	je	1f
+	swapgs
+	movl	$1, %ebx
+1:
+	movq	%rsp, %rdi			/* arg = struct trapframe * */
+	call	intr_dispatch
+
+	testl	%ebx, %ebx
+	jz	2f
+	swapgs
+2:
+	POP_GPRS
+	addq	$16, %rsp			/* discard trapno + err     */
+	iretq
+	.size	isr_paranoid, . - isr_paranoid
 
 /*
  * trapframe_iretq(struct trapframe *tf) -- resume through a trapframe the

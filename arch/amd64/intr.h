@@ -34,6 +34,16 @@
 #define	INTR_VEC_SPURIOUS	0xFF	/* low nibble all ones: old APICs */
 #define	INTR_NVECTORS		256
 
+/*
+ * Offsets into struct trapframe for isr.S, which checks a frame's CS and
+ * RIP before it returns to ring 3, and finds what lies above an IST
+ * frame.  Asserted against the struct below.
+ */
+#define	TF_RIP			136
+#define	TF_CS			144
+#define	TF_RSP			160
+#define	TF_SIZE			176
+
 #ifndef __ASSEMBLER__
 
 #include <stdbool.h>
@@ -78,6 +88,14 @@ struct trapframe {
 	uint64_t	tf_ss;
 };
 
+_Static_assert(offsetof(struct trapframe, tf_rip) == TF_RIP,
+    "TF_RIP disagrees with struct trapframe");
+_Static_assert(offsetof(struct trapframe, tf_cs) == TF_CS,
+    "TF_CS disagrees with struct trapframe");
+_Static_assert(offsetof(struct trapframe, tf_rsp) == TF_RSP,
+    "TF_RSP disagrees with struct trapframe");
+_Static_assert(sizeof(struct trapframe) == TF_SIZE,
+    "TF_SIZE disagrees with struct trapframe");
 _Static_assert(INTR_PIC_BASE + INTR_PIC_LINES <= INTR_LOCAL_BASE &&
     INTR_LOCAL_BASE <= INTR_DYN_FIRST && INTR_DYN_LAST < INTR_VEC_TLB &&
     INTR_VEC_WHERE < INTR_VEC_TIMER && INTR_VEC_TIMER < INTR_VEC_SPURIOUS,

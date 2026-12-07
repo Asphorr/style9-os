@@ -20,6 +20,7 @@
 #include "cpu.h"
 #include "cpufeature.h"
 #include "cpufunc.h"
+#include "darwin.h"
 #include "ddb.h"
 #include "gdt.h"
 #include "idt.h"
@@ -37,6 +38,7 @@
 #include "smap.h"
 #include "specialreg.h"
 #include "spinlock.h"
+#include "syscall.h"
 #include "task.h"
 #include "thread.h"
 #include "trap.h"
@@ -443,6 +445,45 @@ trap_pf(struct trapframe *tf)
 	return (rv == VM_FAULT_OK);
 }
 
+/* ---- returns to ring 3 refused --------------------------------------- */
+
+/*
+ * A return to ring 3 at a RIP outside the user half: a sigreturn frame, a
+ * signal trampoline or an entry point named one.  SYSRET would fault in
+ * ring 0 on Intel with the user's stack already loaded, IRETQ in ring 0 on
+ * the kernel's; the entry stubs and usermode_enter send it here instead.
+ */
+void
+trap_refuse_return(uint64_t rip, const char *how)
+{
+	struct task	*t;
+
+	t = current_thread != NULL ? current_thread->th_task : NULL;
+	kprintf("\n*** %s 0x%llx in '%s' refused: not a user address; thread "
+	    "retired\n", how, (unsigned long long)rip,
+	    t != NULL && t->t_name != NULL ? t->t_name : "?");
+	if (t != NULL && t->t_personality == TASK_PERSONALITY_DARWIN)
+		darwin_zombie_record(t, DARWIN_SIGSEGV);
+	thread_exit();
+	/* NOTREACHED */
+}
+
+void
+trap_return_refused(struct trapframe *tf)
+{
+
+	if (!TRAP_USER_RIP_OK(tf->tf_rip))
+		trap_refuse_return(tf->tf_rip, "IRETQ to ring 3 at rip");
+	trap_refuse_return(tf->tf_rsp, "IRETQ to ring 3 with rsp");
+}
+
+void
+syscall_return_refused(struct syscall_frame *f)
+{
+
+	trap_refuse_return(f->sf_user_rip, "SYSRET to ring 3 at rip");
+}
+
 /* ---- the default: a kernel panic or a retired thread ----------------- */
 
 static void
@@ -517,6 +558,7 @@ exc_type_from_trapno(uint32_t trapno)
 {
 
 	switch (trapno) {
+	case T_DB:
 	case T_BP:
 		return (EXC_TYPE_BREAKPOINT);
 	case T_UD:
@@ -528,6 +570,33 @@ exc_type_from_trapno(uint32_t trapno)
 		return (EXC_TYPE_ARITHMETIC);
 	default:
 		return (EXC_TYPE_BAD_ACCESS);
+	}
+}
+
+/*
+ * The signal a Darwin process dies of when the kernel retires it for an
+ * exception, as XNU's default actions have it, so its parent's wait4 says
+ * how it died rather than finding no child.
+ */
+static int
+darwin_fault_signal(uint32_t trapno)
+{
+
+	switch (trapno) {
+	case T_DB:
+	case T_BP:
+		return (DARWIN_SIGTRAP);
+	case T_UD:
+	case T_NM:
+		return (DARWIN_SIGILL);
+	case T_DE:
+	case T_MF:
+	case T_XM:
+		return (DARWIN_SIGFPE);
+	case T_AC:
+		return (DARWIN_SIGBUS);
+	default:
+		return (DARWIN_SIGSEGV);
 	}
 }
 
@@ -732,6 +801,9 @@ user_fault_die(struct trapframe *tf)
 
 	kprintf("user thread retired by kernel\n");
 
+	if (t != NULL && t->t_personality == TASK_PERSONALITY_DARWIN)
+		darwin_zombie_record(t,
+		    darwin_fault_signal((uint32_t)tf->tf_trapno));
 	thread_exit();
 	/* NOTREACHED */
 }
@@ -832,6 +904,7 @@ trap_ist_selftest(void)
 	static const unsigned int	vec[IST_COUNT] = { T_DF, T_NMI, T_MC };
 	uintptr_t			hi;
 	uintptr_t			lo;
+	uintptr_t			top;
 	unsigned int			cpu;
 	unsigned int			n;
 	unsigned int			slot;
@@ -858,7 +931,8 @@ trap_ist_selftest(void)
 			continue;
 		for (slot = 1; slot <= IST_COUNT; slot++) {
 			gdt_ist_range(cpu, slot, &lo, &hi);
-			if (tss_ist(cpu, slot) != hi ||
+			top = hi - IST_TOP_RESERVE;
+			if (tss_ist(cpu, slot) != top ||
 			    hi - lo != IST_STACK_SIZE) {
 				kprintf("trap-ist: FAIL cpu %u's TSS gives %s "
 				    "the stack 0x%llx, not the top of its own "
@@ -869,12 +943,19 @@ trap_ist_selftest(void)
 				    (unsigned long long)hi);
 				return;
 			}
+			if (*(struct cpu **)top != &cpus[cpu]) {
+				kprintf("trap-ist: FAIL cpu %u's %s stack does "
+				    "not name its per-CPU block above the "
+				    "frame\n", cpu, trap_name(vec[slot - 1]));
+				return;
+			}
 		}
 		n++;
 	}
 	kprintf("trap-ist: PASS -- the #DF, NMI and #MC gates name stacks 1-3 "
 	    "and no other gate names any; the TSS of each of %u online "
-	    "cpu(s) holds its own %u KiB stack in each\n", n,
+	    "cpu(s) holds its own %u KiB stack in each, its per-CPU block "
+	    "kept above the frame\n", n,
 	    (unsigned int)(IST_STACK_SIZE / 1024));
 }
 

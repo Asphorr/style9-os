@@ -25,6 +25,7 @@
 #include "syscall.h"
 #include "task.h"
 #include "thread.h"
+#include "trap.h"
 #include "usermode.h"
 #include "vm.h"
 
@@ -684,12 +685,17 @@ usermode_launcher(void *arg)
  *	%cs = 0x28 | 3 = 0x2B		user code64
  *	%ss = 0x20 | 3 = 0x23		user data
  *	%rflags = 0x202			IF=1, MBS=1
+ *
+ * The entry point is the image's, so it is checked like any return to
+ * ring 3; SWAPGS hands %gs to the user last, as every exit does (cpu.h).
  */
 __attribute__((noreturn))
 void
 usermode_enter(uint64_t user_rip, uint64_t user_rsp)
 {
 
+	if (!TRAP_USER_RIP_OK(user_rip))
+		trap_refuse_return(user_rip, "IRETQ to ring 3 at rip");
 	sched_cpu_to_user();
 	__asm__ __volatile__ (
 	    "pushq $0x23		\n"	/* SS               */
@@ -697,6 +703,7 @@ usermode_enter(uint64_t user_rip, uint64_t user_rsp)
 	    "pushq $0x202		\n"	/* RFLAGS           */
 	    "pushq $0x2B		\n"	/* CS               */
 	    "pushq %1			\n"	/* RIP              */
+	    "swapgs			\n"
 	    "iretq			\n"
 	    :
 	    : "r"(user_rsp), "r"(user_rip)
@@ -718,6 +725,8 @@ static void
 usermode_enter_forked(uint64_t user_rip, uint64_t user_rsp)
 {
 
+	if (!TRAP_USER_RIP_OK(user_rip))
+		trap_refuse_return(user_rip, "IRETQ to ring 3 at rip");
 	sched_cpu_to_user();
 	__asm__ __volatile__ (
 	    "pushq $0x23		\n"	/* SS               */
@@ -740,6 +749,7 @@ usermode_enter_forked(uint64_t user_rip, uint64_t user_rsp)
 	    "xorl %%r13d, %%r13d	\n"
 	    "xorl %%r14d, %%r14d	\n"
 	    "xorl %%r15d, %%r15d	\n"
+	    "swapgs			\n"
 	    "iretq			\n"
 	    :
 	    : "r"(user_rsp), "r"(user_rip)

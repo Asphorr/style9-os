@@ -49,11 +49,19 @@
 /* A thread's kernel stack: the panic and ddb run on the #DF and #MC ones. */
 #define	IST_STACK_SIZE		(16 * 1024)
 
+/*
+ * Kept above each stack's frame: the owning CPU's per-CPU block, which
+ * isr_paranoid compares with the live GS base.  The TSS points this far
+ * below the top, 16 to keep the frame aligned.
+ */
+#define	IST_TOP_RESERVE		16
+
 #ifndef __ASSEMBLER__
 
 #include <stdbool.h>
 #include <stdint.h>
 
+struct syscall_frame;
 struct trapframe;
 
 /*
@@ -89,6 +97,22 @@ const char	*trap_name(unsigned int t);
  * must go straight back.
  */
 bool		trap_dispatch(struct trapframe *tf);
+
+/*
+ * The answer to a return to ring 3 at a RIP outside the user half: the
+ * thread is retired instead, and a Darwin process dies of SIGSEGV.  The
+ * first two are the entry stubs'; `how' says what was refused ("SYSRET
+ * to ring 3 at rip").
+ */
+void		trap_return_refused(struct trapframe *tf)
+		    __attribute__((noreturn));
+void		syscall_return_refused(struct syscall_frame *f)
+		    __attribute__((noreturn));
+void		trap_refuse_return(uint64_t rip, const char *how)
+		    __attribute__((noreturn));
+
+/* Whether ring 3 may be resumed at `rip': the canonical lower half. */
+#define	TRAP_USER_RIP_OK(rip)	(((uint64_t)(rip) >> 47) == 0)
 
 /*
  * An NMI source.  Every handler is asked about every NMI and returns true
