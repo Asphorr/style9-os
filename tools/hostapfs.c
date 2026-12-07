@@ -5,13 +5,13 @@
  *	obj/hostapfs obj/style9.apfs [test ...]
  *
  * fs/apfs is ordinary C over a block device.  What it needs from the kernel
- * (bio_read, bio_write, bio_sync, kmalloc, kfree, kprintf, and three ATA
+ * (bio_read, bio_write, bio_sync, kmalloc, kfree, kprintf, and two disk
  * hooks for the block autopsy) is stubbed here in a line or two each, so the
  * subsystem and its self-tests run against an image file with no kernel,
  * QEMU or boot: a second, not the four minutes of a boot, and apfsck right
  * after.
  *
- * It does not replace the QEMU pass: ring 3, interrupts, the ATA driver and
+ * It does not replace the QEMU pass: ring 3, interrupts, the disk drivers and
  * the cache under bio are absent.  This is for the arithmetic -- paddings,
  * key order, node splits, footer counts.
  *
