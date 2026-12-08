@@ -33,6 +33,8 @@ param(
     [string] $Machine    = 'q35',	# run.ps1's; 'pc' for the ATA path
     [string] $Cpu        = 'Nehalem',
     [string] $Accel      = '',		# run.ps1's; 'whpx' for PCID and real SMP
+    [string] $Smp        = '4',		# run.ps1's, as is -Extra
+    [string[]] $Extra    = @(),
     [switch] $Fresh
 )
 
@@ -102,7 +104,7 @@ while ($b -le $Boots) {
     Remove-Item $log -ErrorAction SilentlyContinue
     Write-Host "[accept] boot $b/$Boots"
     & (Join-Path $Root 'tools\run.ps1') -Disk $disk -Machine $Machine `
-        -Cpu $Cpu -Accel $Accel | Out-Null
+        -Cpu $Cpu -Accel $Accel -Smp $Smp -Extra $Extra | Out-Null
 
     # WAITING FOR ONE TEST IS NOT WAITING FOR THE BOOT.  This used to stop at
     # `filewrite: done` and kill QEMU, but filewrite is followed by ttyprobe,
@@ -163,11 +165,11 @@ while ($b -le $Boots) {
     $panic = ($lines | Select-String -Pattern 'panic').Count
     # A program the boot started that died of a signal: it printed no FAIL,
     # it just stopped, and its checks are missing from the tally above.
-    $died  = $lines | Select-String -CaseSensitive -Pattern 'with no parent to tell'
+    $died  = @($lines | Select-String -CaseSensitive -Pattern 'with no parent to tell')
     $tail  = if ($died.Count -gt 0) { " / $($died.Count) DIED" } else { '' }
     Write-Host "[accept] boot ${b}: $pass PASS / $fail FAIL / $panic panic$tail"
     if ($fail -gt 0) { $lines | Select-String -CaseSensitive -Pattern 'FAIL' | ForEach-Object { "    $_" } }
-    $died | ForEach-Object { "    $_" }
+    foreach ($d in $died) { "    $d" }
     $lines | Select-String -Pattern '^apfs-(room|move):' | ForEach-Object { "    $_" }
     Copy-Item $log (Join-Path $Root "serial-accept$b.log") -Force
 

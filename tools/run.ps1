@@ -37,7 +37,15 @@ param(
     # kernel's MAXCPU is a tested case rather than a broken boot.  The three
     # extra vCPUs sit in the firmware's halt loop until the kernel starts them,
     # which costs the host nothing.
-    [int]    $Smp          = 4,
+    #
+    # A string, so a topology can be given too.  With -Cpu max,
+    #   -Smp '3,maxcpus=512,sockets=2,cores=256,threads=1'
+    #   -Extra '-device','max-x86_64-cpu,socket-id=1,core-id=0,thread-id=0'
+    # puts a fourth processor at APIC id 256: the firmware then hands the
+    # machine over in x2APIC mode and lists that one in an x2APIC MADT entry.
+    [string] $Smp          = '4',
+    # More of QEMU's command line, an element per word.
+    [string[]] $Extra      = @(),
     # q35 puts the disks on an AHCI controller (PCIe, ECAM, MSI); 'pc' puts
     # them on the PIIX's legacy IDE channels, the ATA PIO driver's ground.
     [string] $Machine      = 'q35',
@@ -107,6 +115,9 @@ if (-not $NoDisk -and -not $NoScratch) {
 }
 if ($MonitorPort -gt 0) {
     $qemuArgs += @('-monitor', "tcp:127.0.0.1:$MonitorPort,server,nowait")
+}
+if ($Extra.Count -gt 0) {
+    $qemuArgs += $Extra
 }
 
 Write-Host "starting QEMU; serial -> $LogFile"
