@@ -28,6 +28,10 @@
  * classic LC_DYLD_INFO opcode streams -- binding imports against the
  * dependencies' export tries, and jumps to the main image's LC_MAIN entry.
  *
+ * Before any of that it gives the thread its thread-specific data block
+ * and points the GS base at it (tsd.h): libSystem keeps errno there, and
+ * an image's __thread variables are reached through it (tlv_get_addr).
+ *
  * dyld must carry no bound or rebased pointers of its own, since nobody runs
  * its fixups: no global pointer tables, no `static const char *x = "..."',
  * only code, immediates and RIP-relative arrays and literals.  (A stray
@@ -44,6 +48,8 @@ typedef __UINT64_TYPE__		uint64_t;
 typedef __INT32_TYPE__		int32_t;
 typedef __INT64_TYPE__		int64_t;
 typedef __UINTPTR_TYPE__	uintptr_t;
+
+#include "tsd.h"
 
 /* ---- Mach-O on-disk structures (subset we parse) ------------------------ */
 
@@ -87,6 +93,32 @@ struct segment_command_64 {
 	uint32_t	nsects;
 	uint32_t	flags;
 };
+
+/* The sections of a segment follow its command, nsects of them. */
+struct section_64 {
+	char		sectname[16];
+	char		segname[16];
+	uint64_t	addr;
+	uint64_t	size;
+	uint32_t	offset;
+	uint32_t	align;
+	uint32_t	reloff;
+	uint32_t	nreloc;
+	uint32_t	flags;		/* low byte: the section's type */
+	uint32_t	reserved1;
+	uint32_t	reserved2;
+	uint32_t	reserved3;
+};
+
+/*
+ * The section types that carry thread-local variables: their initial
+ * values, the part of them that starts as zeroes, and one descriptor per
+ * variable (struct tlv_descriptor, below).
+ */
+#define	SECTION_TYPE			0xFFu
+#define	S_THREAD_LOCAL_REGULAR		0x11
+#define	S_THREAD_LOCAL_ZEROFILL		0x12
+#define	S_THREAD_LOCAL_VARIABLES	0x13
 
 struct dylib_command {
 	uint32_t	cmd;
@@ -138,6 +170,32 @@ dsys(long nr, long a, long b, long c)
 	    : "a"(nr), "D"(a), "S"(b), "d"(c)
 	    : "rcx", "r11", "memory");
 	return (ret);
+}
+
+/*
+ * Anonymous, zeroed, read-write memory: mmap(2) with its six arguments,
+ * the fourth in %r10 since `syscall' takes %rcx.  0 on failure.
+ */
+static uint64_t
+map_anon(uint64_t len)
+{
+	register long	r10 __asm__("r10");
+	register long	r8  __asm__("r8");
+	register long	r9  __asm__("r9");
+	uint64_t	ret;
+	unsigned char	cf;
+
+	r10 = 0x1002;			/* MAP_ANON | MAP_PRIVATE */
+	r8  = -1;
+	r9  = 0;
+	__asm__ __volatile__(
+	    "syscall\n\t"
+	    "setc %1\n"
+	    : "=a"(ret), "=r"(cf)
+	    : "a"((long)0x20000C5), "D"((long)0), "S"((long)len),
+	      "d"((long)3), "r"(r10), "r"(r8), "r"(r9)
+	    : "rcx", "r11", "memory");
+	return (cf ? (uint64_t)0 : ret);
 }
 
 /*
@@ -303,6 +361,14 @@ struct image {
 		uint64_t	fileoff;
 		uint64_t	filesize;
 	} segs[IMAGE_MAX_SEGS];
+	/*
+	 * Thread-local variables, as unslid vmaddrs: the descriptors, and
+	 * the span of the initial values they are offsets into.
+	 */
+	uint64_t	tlv_vars;
+	uint64_t	tlv_vars_size;
+	uint64_t	tlv_lo;
+	uint64_t	tlv_hi;
 };
 
 /*
@@ -331,6 +397,33 @@ fileoff_to_runtime(const struct image *im, uint64_t fo)
 		}
 	}
 	return (0);
+}
+
+/* Note where a segment keeps thread-local variables, if it has any. */
+static void
+parse_tlv_sections(const struct segment_command_64 *sg, struct image *im)
+{
+	const struct section_64	*sc;
+	uint32_t		 j;
+
+	sc = (const struct section_64 *)(sg + 1);
+	for (j = 0; j < sg->nsects; j++, sc++) {
+		switch (sc->flags & SECTION_TYPE) {
+		case S_THREAD_LOCAL_VARIABLES:
+			im->tlv_vars = sc->addr;
+			im->tlv_vars_size = sc->size;
+			break;
+		case S_THREAD_LOCAL_REGULAR:
+		case S_THREAD_LOCAL_ZEROFILL:
+			if (sc->addr < im->tlv_lo)
+				im->tlv_lo = sc->addr;
+			if (sc->addr + sc->size > im->tlv_hi)
+				im->tlv_hi = sc->addr + sc->size;
+			break;
+		default:
+			break;
+		}
+	}
 }
 
 static void
@@ -366,6 +459,10 @@ parse_image(uint64_t mh, struct image *im)
 	im->ndeps = 0;
 	im->nsegs = 0;
 	im->have_text = 0;
+	im->tlv_vars = 0;
+	im->tlv_vars_size = 0;
+	im->tlv_lo = ~(uint64_t)0;
+	im->tlv_hi = 0;
 	cf_dataoff = cf_datasize = 0;
 	tr_dataoff = tr_datasize = 0;
 	rb_off = rb_size = 0;
@@ -393,6 +490,7 @@ parse_image(uint64_t mh, struct image *im)
 				im->text_vmaddr = sg->vmaddr;
 				im->have_text = 1;
 			}
+			parse_tlv_sections(sg, im);
 			break;
 		}
 		case LC_DYLD_CHAINED_FIXUPS: {
@@ -950,6 +1048,156 @@ link_image(const struct image *im, const struct linkset *ls)
 	apply_binds(im, ls, im->lazy, im->lazy_size);
 }
 
+/* ---- thread-specific data and thread-local variables -------------------- */
+
+/*
+ * The thread's block (tsd.h), zeroed, with slot 0 naming itself, and the GS
+ * base on it.  First of all: libSystem's errno lives there, and it is one
+ * bound symbol away.
+ */
+static void
+tsd_setup(void)
+{
+	uint64_t	*tsd;
+
+	tsd = (uint64_t *)(uintptr_t)map_anon(TSD_SLOTS * 8);
+	if (tsd == 0) {
+		d_puts("dyld: no memory for the thread's data block\n");
+		dsys(0x2000001, 75, 0, 0);
+	}
+	tsd[TSD_SELF] = (uint64_t)(uintptr_t)tsd;
+	dsys(TSD_SYS_SET_BASE, (long)tsd, 0, 0);
+}
+
+/*
+ * A thread-local variable as compiled code sees it: `thunk' is called with
+ * the descriptor's address in %rdi and answers the variable's address for
+ * the calling thread in %rax, keeping every other register but %rdi.  The
+ * linker leaves `key' zero and `offset' as the variable's place among the
+ * image's initial values.
+ */
+struct tlv_descriptor {
+	uint64_t	thunk;
+	uint64_t	key;
+	uint64_t	offset;
+};
+
+/*
+ * Where each image's initial values are and how long, by image index.  No
+ * pointer in it is linked in: it is filled at run time (see the file
+ * comment).
+ */
+static struct {
+	uint64_t	init;
+	uint64_t	size;
+} tlv_image[LINKSET_MAX];
+
+_Static_assert(LINKSET_MAX <= TSD_TLV_COUNT,
+    "more images than slots for their thread-local blocks");
+
+extern void	tlv_get_addr(void);
+
+/*
+ * Give image `index' its slot and point every descriptor's thunk at
+ * tlv_get_addr.  After the fixups, which bind the thunk to libSystem's
+ * placeholder.
+ */
+static void
+tlv_bind(const struct image *im, int index)
+{
+	struct tlv_descriptor	*d;
+	uint64_t		 n;
+	uint64_t		 i;
+
+	if (im->tlv_vars_size == 0 || im->tlv_hi <= im->tlv_lo)
+		return;
+	tlv_image[index].init = im->tlv_lo + im->slide;
+	tlv_image[index].size = im->tlv_hi - im->tlv_lo;
+
+	d = (struct tlv_descriptor *)(uintptr_t)(im->tlv_vars + im->slide);
+	n = im->tlv_vars_size / sizeof(*d);
+	for (i = 0; i < n; i++) {
+		d[i].thunk = (uint64_t)(uintptr_t)tlv_get_addr;
+		d[i].key = (uint64_t)(TSD_TLV_FIRST + index);
+	}
+}
+
+/*
+ * The calling thread's first use of an image's thread-local variables:
+ * make its copy of their initial values and note it in the image's slot.
+ * The copy sits at the same offset within a page as the original, so every
+ * alignment the linker gave a variable, up to a page, holds in it.
+ */
+uint64_t
+tlv_block(const struct tlv_descriptor *d)
+{
+	const uint8_t	*src;
+	uint8_t		*dst;
+	uint64_t	 map;
+	uint64_t	 size;
+	uint64_t	 i;
+
+	src  = (const uint8_t *)(uintptr_t)
+	    tlv_image[d->key - TSD_TLV_FIRST].init;
+	size = tlv_image[d->key - TSD_TLV_FIRST].size;
+	map  = map_anon(size + 4096);
+	if (map == 0) {
+		d_puts("dyld: no memory for thread-local variables\n");
+		dsys(0x2000001, 76, 0, 0);
+	}
+	dst = (uint8_t *)(uintptr_t)(map + ((uint64_t)(uintptr_t)src & 0xFFF));
+	for (i = 0; i < size; i++)
+		dst[i] = src[i];
+	tsd_set(d->key, (unsigned long)(uintptr_t)dst);
+	return ((uint64_t)(uintptr_t)dst);
+}
+
+/*
+ * tlv_get_addr: every descriptor's thunk.  The block is there after the
+ * first use, and then this is four instructions; otherwise tlv_block makes
+ * it, behind a save of everything the caller may be keeping in a register
+ * across what it takes for a load.
+ */
+__asm__(
+	".text\n"
+	".globl _tlv_get_addr\n"
+	"_tlv_get_addr:\n"
+	"\tmovq 8(%rdi), %rax\n"
+	"\tmovq %gs:(,%rax,8), %rax\n"
+	"\ttestq %rax, %rax\n"
+	"\tje 1f\n"
+	"\taddq 16(%rdi), %rax\n"
+	"\tret\n"
+	"1:\n"
+	"\tpushq %rbp\n"
+	"\tmovq %rsp, %rbp\n"
+	"\tandq $-16, %rsp\n"
+	"\tsubq $576, %rsp\n"
+	"\tfxsave64 (%rsp)\n"
+	"\tmovq %rdi, 512(%rsp)\n"
+	"\tmovq %rsi, 520(%rsp)\n"
+	"\tmovq %rdx, 528(%rsp)\n"
+	"\tmovq %rcx, 536(%rsp)\n"
+	"\tmovq %r8, 544(%rsp)\n"
+	"\tmovq %r9, 552(%rsp)\n"
+	"\tmovq %r10, 560(%rsp)\n"
+	"\tmovq %r11, 568(%rsp)\n"
+	"\tcall _tlv_block\n"
+	"\tmovq 512(%rsp), %rdi\n"
+	"\tmovq 520(%rsp), %rsi\n"
+	"\tmovq 528(%rsp), %rdx\n"
+	"\tmovq 536(%rsp), %rcx\n"
+	"\tmovq 544(%rsp), %r8\n"
+	"\tmovq 552(%rsp), %r9\n"
+	"\tmovq 560(%rsp), %r10\n"
+	"\tmovq 568(%rsp), %r11\n"
+	"\tfxrstor64 (%rsp)\n"
+	"\taddq 16(%rdi), %rax\n"
+	"\tmovq %rbp, %rsp\n"
+	"\tpopq %rbp\n"
+	"\tret\n"
+);
+
 /* ---- entry -------------------------------------------------------------- */
 
 /*
@@ -974,6 +1222,8 @@ dyld_main(uint64_t *sp)
 	int				 i;
 	int				 k;
 	int				 rc;
+
+	tsd_setup();
 
 	main_mh = sp[0];
 	argc = (int)sp[1];
@@ -1041,6 +1291,8 @@ dyld_main(uint64_t *sp)
 	 */
 	for (i = 0; i < ls.n; i++)
 		link_image(&ls.im[i], &ls);
+	for (i = 0; i < ls.n; i++)
+		tlv_bind(&ls.im[i], i);
 
 	/*
 	 * Give the C library the program name before main.  Darwin has no crt0

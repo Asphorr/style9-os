@@ -207,6 +207,10 @@ extern uint8_t	_binary_forkprobe_macho_end[];
 extern uint8_t	_binary_archprobe_macho_start[];
 extern uint8_t	_binary_archprobe_macho_end[];
 
+/* tlsprobe: __thread variables, pthread keys and errno behind %gs. */
+extern uint8_t	_binary_tlsprobe_macho_start[];
+extern uint8_t	_binary_tlsprobe_macho_end[];
+
 /* heapprobe: probes libSystem's malloc. */
 extern uint8_t	_binary_heapprobe_macho_start[];
 extern uint8_t	_binary_heapprobe_macho_end[];
@@ -418,6 +422,8 @@ progreg_init(void)
 	    _binary_forkprobe_macho_start, _binary_forkprobe_macho_end);
 	register_one("archprobe",
 	    _binary_archprobe_macho_start, _binary_archprobe_macho_end);
+	register_one("tlsprobe",
+	    _binary_tlsprobe_macho_start, _binary_tlsprobe_macho_end);
 	register_one("heapprobe",
 	    _binary_heapprobe_macho_start, _binary_heapprobe_macho_end);
 	register_one("ttyprobe",

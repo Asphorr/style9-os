@@ -2103,6 +2103,24 @@ demo_darwin_spawn(void)
 		printf("  archprobe retired after %d turns\n", i);
 	}
 
+	/* tlsprobe: what a Darwin program keeps behind its GS base. */
+	{
+		mach_port_name_t	tprobe_tp;
+
+		tprobe_tp = MACH_PORT_NULL;
+		printf("  >>> spawning tlsprobe -- __thread variables, pthread "
+		    "keys, errno <<<\n");
+		child_id = spawn_args("tlsprobe", 0, NULL, &tprobe_tp);
+		if (child_id < 0) {
+			printf("  spawn_args('tlsprobe') failed (rv=%ld)\n",
+			    child_id);
+			return (96);
+		}
+		for (i = 0; i < 65536 && task_alive((uint64_t)child_id); i++)
+			(void)poll_turn();
+		printf("  tlsprobe retired after %d turns\n", i);
+	}
+
 	/* heapprobe: libSystem's malloc. */
 	{
 		mach_port_name_t	hprobe_tp;

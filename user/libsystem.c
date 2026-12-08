@@ -37,6 +37,8 @@ typedef __WCHAR_TYPE__		wchar_t;
 #define	NULL	((void *)0)
 #define	EOF	(-1)
 
+#include "tsd.h"
+
 /* ---- raw Darwin syscalls ------------------------------------------------ */
 
 /*
@@ -73,11 +75,18 @@ static int	atexit_n;
 
 /*
  * errno's storage.  Apple's <errno.h> defines errno as (*__error()), so
- * binaries read it through that accessor; one cell suffices with one thread
- * per process.  Declared up here because setters are spread through the
- * file.
+ * binaries read it through that accessor.  The cell is the thread's own:
+ * slot TSD_ERRNO of the block behind %gs (tsd.h), which dyld put there
+ * before anything here ran.  Defined up here because setters are spread
+ * through the file.
  */
-static int	g_errno;
+static inline int *
+tsd_errno(void)
+{
+
+	return ((int *)(tsd_get(TSD_SELF) + TSD_ERRNO * 8));
+}
+#define	g_errno		(*tsd_errno())
 
 void
 exit(int code)
@@ -6520,6 +6529,103 @@ pthread_join(void *thread, void **value)
 	(void)thread;
 	(void)value;
 	return (DARWIN_ESRCH);		/* none was ever started */
+}
+
+/*
+ * What is the thread's own, and real: its identity and its keyed data,
+ * both in the block behind %gs (tsd.h).  pthread_self() is that block's
+ * address, slot 0, as on Darwin.
+ *
+ * A key is a slot number, so compiled code that reaches a key's value
+ * inline, as Apple's headers let it, finds what pthread_setspecific stored.
+ * A destructor is kept but has no occasion to run: it runs when a thread
+ * ends while its process goes on, and the one thread here ends with it.
+ */
+#define	TSD_NKEYS	(TSD_SLOTS - TSD_KEY_FIRST)
+
+static unsigned char	tsd_key_used[TSD_NKEYS];
+static void		(*tsd_key_dtor[TSD_NKEYS])(void *);
+
+void *
+pthread_self(void)
+{
+
+	return ((void *)tsd_get(TSD_SELF));
+}
+
+int
+pthread_equal(void *a, void *b)
+{
+
+	return (a == b);
+}
+
+int
+pthread_key_create(unsigned long *key, void (*dtor)(void *))
+{
+	unsigned int	i;
+
+	for (i = 0; i < TSD_NKEYS; i++) {
+		if (tsd_key_used[i])
+			continue;
+		tsd_key_used[i] = 1;
+		tsd_key_dtor[i] = dtor;
+		tsd_set(TSD_KEY_FIRST + i, 0);
+		*key = TSD_KEY_FIRST + i;
+		return (0);
+	}
+	return (DARWIN_EAGAIN);
+}
+
+static int
+tsd_key_ok(unsigned long key)
+{
+
+	return (key >= TSD_KEY_FIRST && key < TSD_SLOTS &&
+	    tsd_key_used[key - TSD_KEY_FIRST]);
+}
+
+int
+pthread_key_delete(unsigned long key)
+{
+
+	if (!tsd_key_ok(key))
+		return (22);				/* EINVAL */
+	tsd_key_used[key - TSD_KEY_FIRST] = 0;
+	tsd_key_dtor[key - TSD_KEY_FIRST] = NULL;
+	return (0);
+}
+
+int
+pthread_setspecific(unsigned long key, const void *value)
+{
+
+	if (!tsd_key_ok(key))
+		return (22);				/* EINVAL */
+	tsd_set(key, (unsigned long)value);
+	return (0);
+}
+
+void *
+pthread_getspecific(unsigned long key)
+{
+
+	if (key >= TSD_SLOTS)
+		return (NULL);
+	return ((void *)tsd_get(key));
+}
+
+/*
+ * The thunk the linker puts in every thread-local variable's descriptor.
+ * dyld replaces it before the program runs (tlv_bind, user/dyld.c), so a
+ * call that arrives here came from an image nobody bound.
+ */
+void
+_tlv_bootstrap(void)
+{
+
+	write(2, "thread-local variable used before dyld bound it\n", 48);
+	abort();
 }
 
 /* ---- files at an offset, and the volume under them ----------------------- */

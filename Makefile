@@ -228,6 +228,7 @@ OBJS	= \
 	$(OBJDIR)/randprobe_macho.o \
 	$(OBJDIR)/forkprobe_macho.o \
 	$(OBJDIR)/archprobe_macho.o \
+	$(OBJDIR)/tlsprobe_macho.o \
 	$(OBJDIR)/heapprobe_macho.o \
 	$(OBJDIR)/ttyprobe_macho.o \
 	$(OBJDIR)/gstty_macho.o \
@@ -429,7 +430,7 @@ DYLDHELLO_BASE = 0x50000000
 
 # clean-room libSystem.B.dylib -- the link-time + runtime dependency of every
 # dynamic program; its -install_name is the path the dyld resolves at runtime.
-$(OBJDIR)/libsystem.dwn.o: $(USER_DIR)/libsystem.c | $(OBJDIR)
+$(OBJDIR)/libsystem.dwn.o: $(USER_DIR)/libsystem.c $(USER_DIR)/tsd.h | $(OBJDIR)
 	$(DARWIN_CC) $(DARWIN_CFLAGS) -c $< -o $@
 
 $(OBJDIR)/libSystem.B.dylib: $(OBJDIR)/libsystem.dwn.o
@@ -437,7 +438,7 @@ $(OBJDIR)/libSystem.B.dylib: $(OBJDIR)/libsystem.dwn.o
 	    -install_name /usr/lib/libSystem.B.dylib -undefined dynamic_lookup
 
 # our dynamic linker: a freestanding MH_EXECUTE at a fixed base, entry _dyld_start.
-$(OBJDIR)/dyld.dwn.o: $(USER_DIR)/dyld.c | $(OBJDIR)
+$(OBJDIR)/dyld.dwn.o: $(USER_DIR)/dyld.c $(USER_DIR)/tsd.h | $(OBJDIR)
 	$(DARWIN_CC) $(DARWIN_CFLAGS) -c $< -o $@
 
 $(OBJDIR)/dyld.macho: $(OBJDIR)/dyld.dwn.o
@@ -611,6 +612,15 @@ $(OBJDIR)/archprobe.dwn.o: $(USER_DIR)/archprobe.c | $(OBJDIR)
 	$(DARWIN_CC) $(DARWIN_CFLAGS) -c $< -o $@
 
 $(OBJDIR)/archprobe.macho: $(OBJDIR)/archprobe.dwn.o $(OBJDIR)/libSystem.B.dylib
+	$(DARWIN_LD) $(DARWIN_LDF) -o $@ $< -L$(OBJDIR) -lSystem.B -e _entry \
+	    -pagezero_size $(DYLDHELLO_BASE)
+
+# tlsprobe (thread-local storage probe): the same shape, for what a program
+# keeps behind its GS base -- __thread variables, pthread keys, errno.
+$(OBJDIR)/tlsprobe.dwn.o: $(USER_DIR)/tlsprobe.c $(USER_DIR)/tsd.h | $(OBJDIR)
+	$(DARWIN_CC) $(DARWIN_CFLAGS) -c $< -o $@
+
+$(OBJDIR)/tlsprobe.macho: $(OBJDIR)/tlsprobe.dwn.o $(OBJDIR)/libSystem.B.dylib
 	$(DARWIN_LD) $(DARWIN_LDF) -o $@ $< -L$(OBJDIR) -lSystem.B -e _entry \
 	    -pagezero_size $(DYLDHELLO_BASE)
 
