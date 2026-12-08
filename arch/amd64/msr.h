@@ -65,6 +65,7 @@
 
 #ifndef __ASSEMBLER__
 
+#include <stdbool.h>
 #include <stdint.h>
 
 static inline uint64_t
@@ -87,6 +88,13 @@ wrmsr(uint32_t msr, uint64_t val)
 	hi = (uint32_t)(val >> 32);
 	__asm __volatile("wrmsr" : : "c" (msr), "a" (lo), "d" (hi));
 }
+
+/*
+ * WRMSR that answers instead of dying: false if the CPU refused the write
+ * with #GP, and nothing was written.  For a register CPUID promises and a
+ * hypervisor may still withhold.  Needs trap_init (trap.c has the recovery).
+ */
+bool		wrmsr_safe(uint32_t msr, uint64_t val);
 
 #endif /* !__ASSEMBLER__ */
 

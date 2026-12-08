@@ -107,9 +107,11 @@ static const char *const	exception_names[T_NEXCEPTIONS] = {
 
 static void	trap_panic(const struct trapframe *) __attribute__((noreturn));
 static void	trap_df(const struct trapframe *) __attribute__((noreturn));
+static bool	trap_gp(struct trapframe *);
 static void	trap_mc(struct trapframe *);
 static void	trap_nmi(struct trapframe *);
 static bool	trap_nmi_probe(struct trapframe *);
+static bool	trap_onfault(struct trapframe *);
 static bool	trap_pf(struct trapframe *);
 static void	mca_init_cpu(bool report);
 static void	user_fault_die(struct trapframe *);
@@ -158,6 +160,7 @@ trap_init(void)
 {
 
 	trap_install(T_PF, trap_pf);
+	trap_install(T_GP, trap_gp);
 	(void)nmi_install(trap_nmi_probe);
 	mca_init_cpu(true);
 }
@@ -393,6 +396,45 @@ trap_df(const struct trapframe *tf)
 	trap_panic(tf);
 }
 
+/* ---- faults a probe asked for ----------------------------------------- */
+
+/*
+ * A kernel fault while a probe has cp_onfault armed is the answer it was
+ * waiting for: resume where it said, with the error code left for it.
+ */
+static bool
+trap_onfault(struct trapframe *tf)
+{
+	struct cpu	*cp;
+
+	cp = curcpu();
+	if ((tf->tf_cs & 3) != 0 || cp->cp_onfault == 0)
+		return (false);
+	cp->cp_probe_err = tf->tf_err;
+	tf->tf_rip = cp->cp_onfault;
+	cp->cp_onfault = 0;
+	return (true);
+}
+
+/*
+ * #GP is the answer only to a probed WRMSR (wrmsr_safe).  The memory probes
+ * expect a page fault and recover as from one -- the exec probe pops a
+ * return address a #GP need not have pushed -- so a #GP inside one of those
+ * is still the default's.  The instruction at the faulting RIP says which.
+ */
+static bool
+trap_gp(struct trapframe *tf)
+{
+	const uint8_t	*insn;
+
+	if ((tf->tf_cs & 3) != 0 || curcpu()->cp_onfault == 0)
+		return (false);
+	insn = (const uint8_t *)(uintptr_t)tf->tf_rip;
+	if (insn[0] != 0x0F || insn[1] != 0x30)		/* WRMSR */
+		return (false);
+	return (trap_onfault(tf));
+}
+
 /* ---- #PF: demand fill ----------------------------------------------- */
 
 /*
@@ -426,20 +468,13 @@ static bool
 trap_pf(struct trapframe *tf)
 {
 	struct task	*t;
-	struct cpu	*cp;
 	uint64_t	 cr2;
 	bool		 from_user;
 	bool		 write;
 	int		 rv;
 
-	/* A probe expected this one: resume where it said (trap_probe). */
-	cp = curcpu();
-	if ((tf->tf_cs & 3) == 0 && cp->cp_onfault != 0) {
-		cp->cp_probe_err = tf->tf_err;
-		tf->tf_rip = cp->cp_onfault;
-		cp->cp_onfault = 0;
+	if (trap_onfault(tf))
 		return (true);
-	}
 
 	/*
 	 * A protection violation means the page is there and the access was
@@ -1155,4 +1190,32 @@ trap_peek(uintptr_t va, void *buf, size_t len)
 		dst[i] = (uint8_t)val;
 	}
 	return (i);
+}
+
+/*
+ * The same window around one WRMSR, whose refusal is a #GP (trap_gp).  The
+ * recovery address goes through %r8: WRMSR's operands are in the other
+ * three.
+ */
+bool
+wrmsr_safe(uint32_t msr, uint64_t val)
+{
+	uint64_t	faulted;
+	bool		s;
+
+	faulted = 0;
+	s = intr_save_disable();
+	__asm __volatile(
+	    "leaq 1f(%%rip), %%r8\n\t"
+	    "movq %%r8, %%gs:%c[of]\n\t"
+	    "wrmsr\n\t"
+	    "jmp 2f\n"
+	    "1:\tmovq $1, %[f]\n"
+	    "2:\tmovq $0, %%gs:%c[of]"
+	    : [f] "+r" (faulted)
+	    : "c" (msr), "a" ((uint32_t)val), "d" ((uint32_t)(val >> 32)),
+	      [of] "i" (offsetof(struct cpu, cp_onfault))
+	    : "r8", "memory");
+	intr_restore(s);
+	return (faulted == 0);
 }
