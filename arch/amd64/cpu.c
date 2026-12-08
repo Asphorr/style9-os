@@ -65,7 +65,7 @@ cpu_bsp_init(void)
  *			   the kernel's copy-on-write faults never happen on
  *			   that CPU and two processes share a "private" page.
  *	no CR4.OSFXSR	-- #UD on the first FXRSTOR, i.e. the first context
- *			   switch.
+ *			   switch (and no OSXSAVE or XCR0: on the first XSAVE).
  *	no CR4.PGE	-- the kernel's entries are flushed at every CR3
  *			   load there: correct, only slower.
  *	no CR4.SMAP	-- kernel dereferences of user pointers do not fault,

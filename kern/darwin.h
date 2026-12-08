@@ -671,7 +671,11 @@ void	darwin_signal_deliver_trap(struct trapframe *tf);
  *		and scratch registers dead: rip/rsp/rflags/rax suffice and
  *		the resume uses the ordinary SYSRET exit.
  *	SGFR2	taken asynchronously: every GPR and the FPU file are saved
- *		and sigreturn leaves via IRETQ.
+ *		and sigreturn leaves via IRETQ.  The FPU file is the kernel's
+ *		own save of it (fpu.h: XSAVE standard format, or FXSAVE),
+ *		sf_fpu_len bytes right after the 192-byte header, which is
+ *		64-byte aligned on the stack.  sigreturn takes any length the
+ *		format allows, up to the kernel's, and makes it safe to load.
  *
  * Both record the mask in force at delivery; the handled signal is blocked
  * during its handler (POSIX) and the mask restored at sigreturn.
@@ -720,15 +724,18 @@ struct darwin_sigframe_full {
 	uint64_t	sf_rip;
 	uint64_t	sf_rsp;
 	uint64_t	sf_rflags;
-	uint8_t		sf_fpu[512] __attribute__((aligned(16)));
+	uint64_t	sf_fpu_len;	/* bytes of FPU file after the header */
+	uint64_t	sf_xcr0;	/* its components; 0: FXSAVE format   */
+	uint64_t	sf_pad[1];
+	/* the FPU file follows, at offset DARWIN_SIGFRAME_FPU_OFF */
 };
+
+#define	DARWIN_SIGFRAME_FPU_OFF		192
 
 _Static_assert(sizeof(struct darwin_sigframe) % 16 == 0,
     "sigframe must be a multiple of 16 to keep the user stack aligned");
-_Static_assert(sizeof(struct darwin_sigframe_full) % 16 == 0,
-    "full sigframe must be a multiple of 16 to keep the user stack aligned");
-_Static_assert(__builtin_offsetof(struct darwin_sigframe_full, sf_fpu) % 16 == 0,
-    "FXSAVE area must be 16-byte aligned or FXSAVE/FXRSTOR #GP");
+_Static_assert(sizeof(struct darwin_sigframe_full) == DARWIN_SIGFRAME_FPU_OFF,
+    "the FPU file must start 64 bytes aligned after the full sigframe");
 
 /*
  * Process-lifecycle arch hooks (arch/amd64/usermode.c).  arch_darwin_fork

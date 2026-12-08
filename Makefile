@@ -54,9 +54,9 @@ QEMU	= /mnt/c/Program\ Files/qemu/qemu-system-x86_64.exe
 # fault gls actually hit.
 #
 # Nehalem is the smallest model that covers what is there: it adds SSE4.2 and
-# POPCNT to Penryn and nothing else -- no AES, no XSAVE, no AVX -- so the
-# FXSAVE-only FPU context switch stays correct, which an AVX-capable model
-# would quietly invalidate (YMM state FXSAVE does not save).
+# POPCNT to Penryn and nothing else -- no AES, no XSAVE, no AVX -- so a boot
+# on it takes the FXSAVE path of the FPU switch.  An AVX model is safe since
+# the switch learned XSAVE (fpu.c); `-cpu max' is the one that exercises it.
 QEMU_CPU = Nehalem
 
 # Four processors, because a guest with one has no MADT worth reading and no

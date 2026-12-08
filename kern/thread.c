@@ -47,6 +47,11 @@ thread_adopt_current(struct task *t, const char *name)
 	th = kmalloc(sizeof(*th));
 	if (th == NULL)
 		return (NULL);
+	th->th_fpu = fpu_area_alloc(&th->th_fpu_mem);
+	if (th->th_fpu == NULL) {
+		kfree(th);
+		return (NULL);
+	}
 
 	spin_init(&th->th_lock, "thread");
 	spin_lock(&threads_lock);
@@ -103,8 +108,6 @@ thread_adopt_current(struct task *t, const char *name)
 			th->th_exc_ports[exi] = NULL;
 	}
 
-	fpu_clean_state(th->th_fpu);
-
 	current_thread = th;
 	task_attach_thread(t, th);
 
@@ -151,6 +154,11 @@ thread_create(struct task *t, void (*entry)(void *), void *arg,
 	th = kmalloc(sizeof(*th));
 	if (th == NULL)
 		return (NULL);
+	th->th_fpu = fpu_area_alloc(&th->th_fpu_mem);
+	if (th->th_fpu == NULL) {
+		kfree(th);
+		return (NULL);
+	}
 
 	spin_init(&th->th_lock, "thread");
 	spin_lock(&threads_lock);
@@ -159,6 +167,7 @@ thread_create(struct task *t, void (*entry)(void *), void *arg,
 
 	kstack = kstack_alloc(THREAD_DEFAULT_KSTACK, "thread", th->th_id);
 	if (kstack == NULL) {
+		fpu_area_free(th->th_fpu_mem);
 		kfree(th);
 		return (NULL);
 	}
@@ -216,8 +225,6 @@ thread_create(struct task *t, void (*entry)(void *), void *arg,
 		for (exi = 0; exi < EXC_TYPE_COUNT; exi++)
 			th->th_exc_ports[exi] = NULL;
 	}
-
-	fpu_clean_state(th->th_fpu);
 
 	/*
 	 * Fake-call frame at the high end of the kstack.  switch.S

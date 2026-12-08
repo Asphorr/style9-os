@@ -273,12 +273,13 @@ struct thread {
 	struct port		*th_exc_ports[EXC_TYPE_COUNT];
 
 	/*
-	 * x87/SSE register file (FXSAVE area), saved and restored by
-	 * thread_switch_asm on every switch.  16-byte aligned for
-	 * FXSAVE/FXRSTOR (the thread is kmalloc'd 16-aligned; the attribute
-	 * pins the offset).  Seeded by fpu_clean_state at create.
+	 * The FPU/SIMD register file (fpu.h): fpu_area_size() bytes, 64-byte
+	 * aligned, saved and restored by thread_switch_asm on every switch;
+	 * th_fpu_mem is the allocation it sits in.  Holds the clean state
+	 * until the thread first runs.
 	 */
-	uint8_t			 th_fpu[512] __attribute__((aligned(16)));
+	void			*th_fpu;
+	void			*th_fpu_mem;
 };
 
 /*

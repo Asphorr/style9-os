@@ -11,6 +11,7 @@
 
 #include "clock.h"
 #include "cpu.h"
+#include "fpu.h"
 #include "gdt.h"
 #include "kmem.h"
 #include "kprintf.h"
@@ -1157,6 +1158,7 @@ sched_reap_zombies(void)
 
 		if (z->th_kstack_owned && z->th_kstack_base != NULL)
 			kstack_free(z->th_kstack_base, z->th_kstack_size);
+		fpu_area_free(z->th_fpu_mem);
 
 		task_detach_thread(t, z);
 		kfree(z);

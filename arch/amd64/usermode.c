@@ -11,6 +11,7 @@
 #include "cpu.h"
 #include "darwin.h"
 #include "elf.h"
+#include "fpu.h"
 #include "gdt.h"
 #include "kmem.h"
 #include "kprintf.h"
@@ -871,6 +872,11 @@ arch_darwin_fork(struct syscall_frame *f)
 		kfree(fa);
 		return (SYS_E_NOMEM);
 	}
+	/*
+	 * The parent's registers, which are still live: the rounding mode, a
+	 * masked exception, whatever a vector held across the syscall.
+	 */
+	fpu_save(th->th_fpu);
 	pid = (long)child->t_id;
 	thread_start(th);
 
@@ -918,6 +924,9 @@ arch_darwin_execve(const unsigned char *image, unsigned long image_size,
 		thread_exit();
 		/* NOTREACHED */
 	}
+
+	/* The new image's registers start clean, not as the old one left them. */
+	fpu_reset();
 
 	f->sf_user_rip    = rip;
 	f->sf_user_rsp    = rsp;

@@ -196,8 +196,12 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	trap_ist_selftest();
 	trap_nmi_selftest();
 
-	/* With guard stacks in place on every CPU. */
+	/*
+	 * With guard stacks in place on every CPU.  The FPU test wants the
+	 * APs still parked: its two threads must share one register file.
+	 */
 	pmap_protect_selftest();
+	fpu_selftest();
 
 	kmain_memory_smoke();
 	kmain_run_tests();
@@ -676,9 +680,8 @@ kmain_memory(uint32_t mb_magic, uint32_t mb_info)
 	bootstrap_init();
 	task_subsystem_init();
 	/*
-	 * Enable SSE/x87 and capture the clean FXSAVE template before any
-	 * thread exists: the boot thread and every thread_create seed th_fpu
-	 * from it.
+	 * Choose XSAVE or FXSAVE and build the clean state before any thread
+	 * exists: the boot thread and every thread_create start from it.
 	 */
 	fpu_init();
 	thread_subsystem_init();

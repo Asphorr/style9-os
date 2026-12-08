@@ -12,6 +12,7 @@
 #include "clock.h"
 #include "cpu.h"
 #include "darwin.h"
+#include "fpu.h"
 #include "fs.h"
 #include "gdt.h"
 #include "host.h"
@@ -3062,10 +3063,12 @@ darwin_signal_setup_frame_trap(struct trapframe *tf, int signo,
 	struct task			*t;
 	uint64_t			 base;
 	uint64_t			 fa;
+	uint32_t			 fpu_len;
 
 	t = current_thread->th_task;
 	if (t->t_sig_tramp == 0)
 		return (-1);
+	fpu_len = fpu_area_size();
 
 	frame.sf_magic = DARWIN_SIGFRAME_MAGIC_FULL;
 	frame.sf_signo = (uint64_t)signo;
@@ -3088,17 +3091,23 @@ darwin_signal_setup_frame_trap(struct trapframe *tf, int signo,
 	frame.sf_rip   = tf->tf_rip;
 	frame.sf_rsp   = tf->tf_rsp;
 	frame.sf_rflags = tf->tf_rflags;
+	frame.sf_fpu_len = fpu_len;
+	frame.sf_xcr0  = fpu_xcr0();
+	frame.sf_pad[0] = 0;
 
 	/*
-	 * The interrupted thread's x87/SSE state is still in the registers
-	 * (only thread_switch_asm spills th_fpu), so FXSAVE here captures what
-	 * the handler is about to clobber.
+	 * The interrupted thread's FPU state is still in the registers (only
+	 * thread_switch_asm spills th_fpu), so saving it into th_fpu captures
+	 * what the handler is about to clobber.  A switch during the copyout
+	 * saves the same registers there again.
 	 */
-	__asm__ __volatile__ ("fxsave (%0)" : : "r"(frame.sf_fpu) : "memory");
+	fpu_save(current_thread->th_fpu);
 
-	base = (tf->tf_rsp - 128) & ~(uint64_t)15;
-	fa   = base - sizeof(frame);
-	if (syscall_copyout((void *)fa, &frame, sizeof(frame)) != 0)
+	base = (tf->tf_rsp - 128) & ~(uint64_t)63;
+	fa   = base - DARWIN_SIGFRAME_FPU_OFF - fpu_len;
+	if (syscall_copyout((void *)fa, &frame, sizeof(frame)) != 0 ||
+	    syscall_copyout((void *)(fa + DARWIN_SIGFRAME_FPU_OFF),
+	    current_thread->th_fpu, fpu_len) != 0)
 		return (-1);
 
 	t->t_sig_mask |= darwin_sigbit(signo);		/* blocked in handler */
@@ -3146,12 +3155,32 @@ darwin_sigreturn_full(uint64_t uctx)
 	struct darwin_sigframe_full	frame;
 	struct trapframe		tf;
 	struct task			*t;
+	void				*fpu;
+	void				*fpu_mem;
+	bool				 ok;
 
-	t = current_thread->th_task;
-	if (syscall_copyin(&frame, (const void *)uctx, sizeof(frame)) != 0 ||
-	    frame.sf_magic != DARWIN_SIGFRAME_MAGIC_FULL) {
+	t   = current_thread->th_task;
+	fpu = NULL;
+	ok  = syscall_copyin(&frame, (const void *)uctx, sizeof(frame)) == 0 &&
+	    frame.sf_magic == DARWIN_SIGFRAME_MAGIC_FULL &&
+	    frame.sf_fpu_len <= fpu_area_size() &&
+	    frame.sf_xcr0 == fpu_xcr0();
+	if (ok) {
+		/*
+		 * Into an area of its own, not th_fpu: a switch during the
+		 * copyin would save the live registers over a half-copied
+		 * th_fpu.  fpu_restore_user disarms what could fault.
+		 */
+		fpu = fpu_area_alloc(&fpu_mem);
+		ok  = fpu != NULL &&
+		    syscall_copyin(fpu, (const void *)(uctx +
+		    DARWIN_SIGFRAME_FPU_OFF), (size_t)frame.sf_fpu_len) == 0;
+	}
+	if (!ok) {
 		kprintf("darwin: bad async sigreturn frame @0x%llx\n",
 		    (unsigned long long)uctx);
+		if (fpu != NULL)
+			fpu_area_free(fpu_mem);
 		darwin_zombie_record(t, DARWIN_SIGKILL);
 		thread_exit();
 		/* NOTREACHED */
@@ -3185,9 +3214,19 @@ darwin_sigreturn_full(uint64_t uctx)
 
 	/*
 	 * FPU state last: the kernel (-mno-sse) touches no x87/XMM before the
-	 * IRETQ, and a context switch in between preserves it.
+	 * IRETQ, and a context switch in between preserves it.  A length the
+	 * format cannot have is a corrupt frame, like a bad magic.
 	 */
-	__asm__ __volatile__ ("fxrstor (%0)" : : "r"(frame.sf_fpu) : "memory");
+	ok = fpu_restore_user(fpu, (size_t)frame.sf_fpu_len);
+	fpu_area_free(fpu_mem);
+	if (!ok) {
+		kprintf("darwin: sigreturn frame @0x%llx carries %llu bytes of "
+		    "FPU state\n", (unsigned long long)uctx,
+		    (unsigned long long)frame.sf_fpu_len);
+		darwin_zombie_record(t, DARWIN_SIGKILL);
+		thread_exit();
+		/* NOTREACHED */
+	}
 
 	trapframe_iretq(&tf);
 	/* NOTREACHED */

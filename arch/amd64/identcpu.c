@@ -141,6 +141,8 @@ static const unsigned int	cpufeat_ap_match[] = {
 	CPUFEAT_SMEP,
 	CPUFEAT_SMAP,
 	CPUFEAT_XSAVE,
+	CPUFEAT_AVX,
+	CPUFEAT_AVX512F,
 };
 
 #define	NELEM(a)	(sizeof(a) / sizeof((a)[0]))
