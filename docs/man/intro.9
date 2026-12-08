@@ -54,7 +54,7 @@ timer, each named and counted.
 .Xr kmem 9
 .Pq power-of-two slabs with 0xFE red zones + 0xDE freelist poison ,
 .Xr pmap 9
-.Pq per-task page tables; a shootdown reaches only the CPUs with the pmap loaded, a range in one request ,
+.Pq per-task page tables; a shootdown reaches only the CPUs with the pmap loaded, a range in one request; with PCIDs a task keeps its TLB entries across a switch ,
 .Xr vm_allocate 9
 .Pq user-VA ranges .
 Kernel stacks sit over unmapped guard space; an overflow is reported by
@@ -62,6 +62,12 @@ the #DF, by stack.
 .It Sy fpu
 XSAVE with x87, SSE and AVX where the CPU has it, FXSAVE where not; a
 per-thread area of the size CPUID gives.
+.It Sy pcb
+Ring 3's FS and GS bases, per thread, for thread-local storage: set by
+.Dv SYS_SYSARCH ,
+by Darwin's machine-dependent call 3, or by the program where the CPU
+has FSGSBASE; carried by fork, dropped by exec.
+With UMIP ring 3 cannot read the table registers.
 .It Sy scheduling
 Cooperative + preemptive round-robin with PIT @ 100 Hz; idle thread
 reaps zombies; timed-waiter list backs

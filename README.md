@@ -55,13 +55,14 @@ so a flat `fs/` had stopped saying which files belonged to what.
 | darwin abi | `kern/darwin.c` | XNU binary compat, S2/S3: a per-task syscall personality, through which **ring 3 can now change the disk** -- `open(2)` honours `O_CREAT`/`O_TRUNC`/`O_APPEND`, `write(2)` on a file descriptor reaches the APFS writer, `unlink(2)` takes a name back out, `mkdir(2)`/`rmdir(2)` make and remove a directory with the mode they were given less this task's `umask(2)`, `chmod(2)`/`fchmod(2)` change one afterwards, a directory can be OPENED (a descriptor that names a place: `read(2)` on it answers EISDIR, and `openat`/`fdopendir`/`fchdir`/`fchmod` are built on it), and a real Apple `dash` redirecting with `>` makes a file that survives the machine being switched off.  **The terminal can be told what to do**: `ioctl(2)` at 54 carries `TIOCGETA`/`TIOCSETA`/`TIOCGWINSZ`, the kernel keeps a `struct termios` in Apple's exact layout (asserted, not assumed -- the size is encoded in the ioctl number), and the line discipline asks the flags instead of assuming them, so a program that turns ICANON and ECHO off reads one keystroke with no Return behind it.  A file and a pipe answer ENOTTY, which is what `isatty(3)` is built out of.  **Readiness can be asked**: `select(2)`, `pselect` and `poll(2)` answer for files, pipe ends and the console over one broadcast channel and a generation count, pselect's mask swap survives the signal that ends the wait, `access(2)` and `ftruncate(2)` exist, the environment crosses `execve(2)`, `/bin/sh` resolves to dash for a Darwin task, and `/dev/null`, `/dev/console` and `/dev/tty` open.  A Mach-O carrying an `LC_BUILD_VERSION` for macOS is tagged `TASK_PERSONALITY_DARWIN`, and `syscall_dispatch` routes it to `darwin_dispatch`, which decodes Apple's class-encoded `%rax` -- class 2 = BSD `write`/`getpid`/`exit` with the carry-flag errno convention; class 1 = Mach `task_self_trap`/`mach_reply_port`/`mach_msg` traps -- and translates each onto the style9 primitive.  The `mach_msg` trap drives the kernel's existing message queue, so a Darwin task does real IPC; the native style9 syscall table is left untouched |
 | progreg | `kern/progreg.c` | "program registry" -- two dozen user programs embedded in the kernel image via objcopy, delivered as ELF or (for the Mach-O loader + Darwin demos) Mach-O containers.  `progreg_spawn(name)` creates a task and loads the matching image into it; `SYS_SPAWN` is the userspace door |
 | cpu | `arch/amd64/identcpu.c`, `cpufeature.h`, `specialreg.h`, `cpufunc.h` | one pass over CPUID at boot into a feature table (`cpu_has(CPUFEAT_SMAP)`), the vendor, model and brand logged, the features the kernel cannot run without checked by name, and every application processor checked against the boot one; every control-register, EFER, RFLAGS, XCR0 and page-fault bit by name, and the privileged instructions as inlines.  `boot.S` stops with a message, not a reset, on a CPU without long mode or NX |
-| traps | `arch/amd64/trap.c`, `idt.c`, `isr.S` | exceptions claimed through `trap_install`, the rest retiring the thread or panicking with a symbolicated autopsy.  #DF, NMI and #MC run on stacks of their own (IST), so a stack that ran out or an NMI on the first instruction after SYSCALL is reported, not a silent reset; NMI sources share the vector through `nmi_install`; #MC reads the MCA banks.  The GS base is the kernel's only in the kernel: SWAPGS on every entry and exit, and NMI, #DF and #MC ask the MSR which base is live, so a ring-3 `mov %ax, %gs` cannot take the kernel's per-CPU block away.  Every return to ring 3 is checked for a RIP and RSP in the user half, and SYSCALL masks TF, AC, NT and IOPL, so ring 3 cannot single-step the kernel's entry or turn SMAP off for a call.  A Darwin process the kernel retires for a fault dies of the signal XNU would send; `archprobe` tries each of these from ring 3 |
+| traps | `arch/amd64/trap.c`, `idt.c`, `isr.S` | exceptions claimed through `trap_install`, the rest retiring the thread or panicking with a symbolicated autopsy.  #DF, NMI and #MC run on stacks of their own (IST), so a stack that ran out or an NMI on the first instruction after SYSCALL is reported, not a silent reset; NMI sources share the vector through `nmi_install`; #MC reads the MCA banks.  The GS base is the kernel's only in the kernel: SWAPGS on every entry and exit, and NMI, #DF and #MC ask the MSR which base is live, so a ring-3 `mov %ax, %gs` cannot take the kernel's per-CPU block away.  Every return to ring 3 is checked for a RIP and RSP in the user half, and SYSCALL masks TF, AC, NT and IOPL, so ring 3 cannot single-step the kernel's entry or turn SMAP off for a call.  With UMIP, ring 3 cannot ask where the GDT and IDT are either.  A Darwin process the kernel retires for a fault dies of the signal XNU would send; `archprobe` tries each of these from ring 3 |
 | irqs | `arch/amd64/intr.c` | one record per vector, the layout in `intr.h`: 8259 lines, a pool for MSI (`intr_vector_alloc` / `intr_vector_free`), the IPIs and the APIC timer, each named and counted -- `intr` in the kernel shell, and at the end of boot |
 | pic, pit | `arch/amd64/pic.c`, `pit.c` | 8259 remap to 0x20/0x28, PIT @ 100 Hz with quantum tracking |
 | clock | `kern/tsc.c`, `clock.c` | rdtsc + PIT-anchored calibration, `uptime_ms`, busy-sleep |
 | memory map | `kern/memmap.c` | parses MB1 / MB2 / PVH boot info into one sorted table |
 | pmm | `vm/pmm.c` | bitmap page allocator, first-fit, capped at boot identity-map |
-| pmap | `arch/amd64/pmap.c`, `cpuset.h` | per-task 4-level page tables (kernel half shared, user half private); `pmap_kenter / kremove / kextract` for kernel mappings, `pmap_enter / remove / extract` for per-task user mappings.  A TLB shootdown goes only to the CPUs that have the pmap in CR3 (a set kept by `pmap_activate`), so a task on one CPU costs no message; `pmap_batch_*` and `pmap_remove_range` send one request for a range and free its frames after it.  The kernel's own map is narrowed at boot: text r-x, rodata r--, data and everything else rw- and no-execute, page zero unmapped (NULL faults), kernel entries global |
+| pmap | `arch/amd64/pmap.c`, `cpuset.h` | per-task 4-level page tables (kernel half shared, user half private); `pmap_kenter / kremove / kextract` for kernel mappings, `pmap_enter / remove / extract` for per-task user mappings.  A TLB shootdown goes only to the CPUs that have the pmap in CR3 (a set kept by `pmap_activate`), so a task on one CPU costs no message; `pmap_batch_*` and `pmap_remove_range` send one request for a range and free its frames after it.  The kernel's own map is narrowed at boot: text r-x, rodata r--, data and everything else rw- and no-execute, page zero unmapped (NULL faults), kernel entries global.  Where the CPU has PCIDs a task's TLB entries survive a switch away and back: names are per CPU, and a pmap that changes takes its name away from every CPU that had it cached |
+| pcb | `arch/amd64/pcb.c`, `pcb.h`, `sysarch.c` | the machine state a thread has beyond its stack and FPU file: ring 3's FS and GS bases, per thread, loaded lazily at the switch, carried by fork and dropped by exec.  Set by `SYS_SYSARCH` (native), by Darwin's machine-dependent call 3, or by the program itself where the CPU has FSGSBASE |
 | kstack | `arch/amd64/kstack.c` | kernel stacks in a slot of their own, the stack at the top of 64 KiB and the rest unmapped; static stacks (boot, IST) keep a guard page in .bss.  An overflow lands in a hole, and the #DF says whose stack it was |
 | fpu | `arch/amd64/fpu.c`, `switch.S` | XSAVE with x87, SSE, AVX (and AVX-512 when whole) where the CPU has it, FXSAVE where not; a per-thread area of the size CPUID gives, the clean state written rather than captured.  fork carries the parent's registers, execve starts clean, and a sigreturn frame's FPU file is made safe to restore before it is |
 | vm map | `vm/vm.c` | per-task `vm_map` records anon user-VA ranges; `vm_map_find_space` picks free holes, `vm_map_release_anon` walks `VME_F_ANON` entries at task teardown and `pmm_free_page`s each leaf before `pmap_destroy` rips the page-table tree |
@@ -127,7 +128,11 @@ Requires `gcc` with `-mcmodel=kernel`, GNU `ld`, and `qemu-system-x86_64`.
 Built+tested with the toolchain in WSL on a Windows host; a PowerShell
 wrapper for QEMU launching is in `tools/runlog.ps1`, and
 `tools/accept.ps1` boots the kernel N times over and runs `apfsck` after
-each, which is what a filesystem change is held to.
+each, which is what a filesystem change is held to.  Both take `-Accel
+whpx` (with a named model, e.g. `-Cpu Skylake-Client-v1`) to run on the
+host's own processor instead of QEMU's emulator: four CPUs truly at once,
+faults the emulator does not raise, and PCIDs, which it does not model.
+The emulator's `-Cpu max` is the one with UMIP.
 
 `make hostcheck` runs the **APFS subsystem and its self-tests on the
 host**, with no kernel and no QEMU: `fs/apfs` reaches outside itself for
@@ -1339,7 +1344,9 @@ CR3 later and walks the new tables. Kernel mappings, global from this rung on,
 still go to everyone. A range goes as one request: `pmap_batch_*` collect up
 to 32 pages, or "everything" past that, and free the frames only once the
 invalidation is done. Kernel stacks, which a thread's exit unmaps, go sixteen
-at a time.
+at a time. A processor that has not answered in 100 ms is named and left
+behind, marked: the request it missed is overwritten by the next one, so its
+next look forgets its whole TLB instead.
 
 The same boot now sends **42 messages after its selftests, in 14 requests**,
 and makes 21,595 changes no other CPU had to hear of. `tlb-target` changes a
@@ -1373,6 +1380,18 @@ corrupt whatever kmalloc had put there. `kernel-wx` touches all of it at boot
 through `trap_probe`, which catches the fault a selftest expects: page zero,
 text and rodata writes, a call into data, a stack and the heap, the guards.
 
+Four readers had taken "below 1 GiB" to mean "there": the backtrace, which
+stopped at its first frame on any thread's stack; the autopsy, which reads the
+code at a faulting rip; `ddb`'s `x`; and AHCI, which refused a DMA buffer on a
+kernel stack. The first three go through `trap_peek`, which copies until
+memory stops, and the disk layer bounces a buffer that is not direct-map
+memory. The autopsy mattered most: a program that called through a null
+pointer took the kernel down with it, the report of its fault reading page
+zero. A variant kernel with the plain read back **panics at archprobe's eighth
+check**; this one retires the child with SIGSEGV. And a task's pmap now
+refuses any address whose tables are the kernel's: under the image they are
+4 KiB tables, fine enough to take a user leaf.
+
 ## AVX, saved
 
 The FPU switch was FXSAVE: x87 and SSE. CR4.OSXSAVE was never set, so an AVX
@@ -1390,9 +1409,95 @@ bit, a component XCR0 does not enable, a compacted-format bit or a reserved
 header byte would each be a #GP in ring 0. The old frame's FXRSTOR already was
 one for MXCSR, on hardware; QEMU's TCG loads the bits without complaint, which
 is why `archprobe` checks the value that comes back rather than whether the
-machine stayed up. A variant kernel that switches with FXSAVE on an AVX CPU
-fails both `fpu-switch` (**256 bytes lost: the sixteen upper halves**) and
-archprobe's ymm check.
+machine stayed up. Under WHPX the restore is the host processor's own, which
+does fault, and the check passes there too. A variant kernel that switches
+with FXSAVE on an AVX CPU fails both `fpu-switch` (**256 bytes lost: the
+sixteen upper halves**) and archprobe's ymm check.
+
+## A segment base for every thread
+
+A program finds its thread-local storage through a segment base: a Darwin
+binary through `%gs`, where `%gs:0` is `pthread_self()` and the slots after it
+are errno and the pthread keys, a SysV one through `%fs`. In long mode that
+base is in an MSR, not in the selector, and the kernel had one value for
+everybody: zero.
+
+Each thread now has a `struct pcb` -- the machine state its kernel stack and
+FPU area do not hold -- with ring 3's FS and GS bases in it. The kernel's own
+GS base is live only inside the kernel, so ring 3's waits in
+`IA32_KERNEL_GS_BASE` for the SWAPGS on the way out, and that is what the
+switch writes. It is lazy twice over: a thread that has never been in ring 3
+has no bases, so the registers keep the last user thread's through any number
+of kernel threads; and each CPU remembers what its registers hold, so a thread
+coming back to them writes nothing. fork gives the child the parent's bases,
+the copy being at the same address; exec drops them.
+
+A base is set three ways. Darwin's machine-dependent call 3
+(`thread_fast_set_cthread_self`, the one libpthread issues) sets GS, turning an
+address that is not ring 3's into zero as XNU does. `SYS_SYSARCH` is the
+native door: one row in the system-call table and the operation in the first
+argument, so the next thing only this architecture has is a number in
+`sysarch.h`, not a system call. And where the CPU has FSGSBASE the program
+writes the register itself and the kernel does not see it happen; the pcb then
+catches up when the thread is switched out, forks or asks. The kernel reads
+ring 3's GS base the same way, between two SWAPGS with interrupts off; NMI,
+#DF and #MC, which can land between them, already ask the MSR which base is
+live.
+
+That is the kernel's half. `dyld` now gives the thread its block before any
+other image runs, libSystem keeps errno in it and hands the rest out as
+pthread keys, and a `__thread` variable works: the linker leaves a descriptor
+per variable, dyld points its thunk at `tlv_get_addr`, and the thread's copy
+of the image's initial values is made at first touch, at the same offset
+within a page as the original so that an aligned variable stays aligned.
+Every Darwin program in the boot now reads errno through `%gs`.
+
+`archprobe` gives **six children a base each and has them read through it for
+300 ms on four processors**: none may ever read another's. It checks that a
+grandchild reads through the block its parent set, that a kernel address
+becomes zero, and, with FSGSBASE, that what a program wrote by instruction is
+still there after interrupts, switches and a system call. `tlsprobe` is the
+compiler's own code for `__thread`, pthread keys and errno, and their fate
+across a fork.
+
+## A task keeps its TLB
+
+A CR3 load drops every translation that is not global. So a task that was
+switched away from and back to found its TLB empty each time, a kernel thread
+in between included.
+
+With PCIDs the TLB tags each entry with a twelve-bit name from CR3's low bits,
+and a load can keep what the incoming name already has. Names are per CPU:
+each hands out 1 to 4095 in order (0 is the kernel pmap's, which has only
+global entries), a pmap remembers per CPU the name it got and in which
+generation, and a CPU that runs out starts again at 1 in a new generation,
+which voids every name it gave before. A name is loaded flushing the first
+time, so nothing is ever flushed for a pmap that is destroyed.
+
+Keeping entries is safe only if they are forgotten in time. A change to a pmap
+is told to the CPUs that have it loaded, as before. A CPU that has it cached
+under a name but not loaded is not told: its generation for that pmap is
+zeroed, and no generation is zero, so its next activation there takes a fresh
+name. The order is the active set's -- the changer zeroes, fences and reads
+the set; an activating CPU joins the set and then reads its generation -- so
+one of the two always sees the other.
+
+`pmap-pcid` puts two address spaces' different pages at one address and goes
+back and forth: each must read its own, also when it returns under the name
+it kept; a page swapped under the one that is not loaded must be seen on
+return, which is exactly the stale entry a kept name would serve; and the
+names must survive running out. A variant kernel without the zeroing **reads
+the old page there**. Over a boot through the demos, **83,520 switches to a
+task kept its entries and 1,345 started clean**. QEMU's emulator does not
+model PCIDs, so this runs under WHPX, on the host's own processor.
+
+## What ring 3 may not ask
+
+SGDT, SIDT, SLDT, SMSW and STR are unprivileged by an accident of history: a
+program can ask where the kernel's GDT, IDT and TSS are, which is of use only
+to an attack. CR4.UMIP makes them fault in ring 3, and costs the kernel
+nothing. It is set next to SMAP and SMEP, on every CPU; `archprobe` runs SIDT
+in a child and expects SIGSEGV where CPUID says the CPU has it.
 
 ## Four processors, one runqueue
 
