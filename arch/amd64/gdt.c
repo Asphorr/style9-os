@@ -9,6 +9,7 @@
 
 #include "cpu.h"
 #include "gdt.h"
+#include "kstack.h"
 #include "trap.h"
 
 /*
@@ -66,10 +67,19 @@ static struct tss	tss[MAXCPU] __attribute__((aligned(16)));
 
 /*
  * Static, not allocated: the boot CPU loads its TSS before there is an
- * allocator, and a stack that could be missing is no use to a #DF.
+ * allocator, and a stack that could be missing is no use to a #DF.  Each
+ * has a guard page under it (kstack.h), so one overflowing into the next
+ * stops there instead.
  */
-static uint8_t		ist_stack[MAXCPU][IST_COUNT][IST_STACK_SIZE]
-			    __attribute__((aligned(16)));
+struct ist_stack {
+	uint8_t		is_guard[4096];
+	uint8_t		is_stack[IST_STACK_SIZE];
+} __attribute__((aligned(4096)));
+
+static struct ist_stack	ist_stacks[MAXCPU][IST_COUNT];
+
+KSTACK_GUARD(kg_ist, ist_stacks, MAXCPU * IST_COUNT, sizeof(struct ist_stack),
+    "an exception stack (#DF, NMI or #MC)");
 
 /*
  * Fill the flat descriptors.  Written out, not copied from a template: the
@@ -117,7 +127,7 @@ gdt_init_cpu(void)
 	tss[me].rsp0 = 0;
 	tss[me].io_map_base = sizeof(struct tss);
 	for (k = 0; k < IST_COUNT; k++) {
-		top = (uint64_t)(uintptr_t)&ist_stack[me][k][0] +
+		top = (uint64_t)(uintptr_t)&ist_stacks[me][k].is_stack[0] +
 		    IST_STACK_SIZE - IST_TOP_RESERVE;
 		*(struct cpu **)(uintptr_t)top = &cpus[me];
 		tss[me].ist[k] = top;
@@ -185,6 +195,6 @@ gdt_ist_range(unsigned int cpu, unsigned int slot, uintptr_t *lo,
 	*hi = 0;
 	if (cpu >= MAXCPU || slot < 1 || slot > IST_COUNT)
 		return;
-	*lo = (uintptr_t)&ist_stack[cpu][slot - 1][0];
+	*lo = (uintptr_t)&ist_stacks[cpu][slot - 1].is_stack[0];
 	*hi = *lo + IST_STACK_SIZE;
 }

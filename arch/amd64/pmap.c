@@ -10,16 +10,22 @@
 #include <stdint.h>
 
 #include "cpu.h"
+#include "cpufeature.h"
 #include "cpufunc.h"
+#include "cpuset.h"
+#include "gdt.h"
 #include "intr.h"
 #include "kmem.h"
 #include "kprintf.h"
+#include "kstack.h"
 #include "lapic.h"
 #include "panic.h"
 #include "pmap.h"
 #include "pmm.h"
+#include "sched.h"
 #include "specialreg.h"
 #include "spinlock.h"
+#include "trap.h"
 #include "tsc.h"
 
 /*
@@ -50,15 +56,28 @@
 #define	PTE_NX			((uint64_t)1 << 63)
 
 #define	PTE_PA_MASK		((uint64_t)0x000FFFFFFFFFF000)
+#define	PDE_2M_PA_MASK		((uint64_t)0x000FFFFFFFE00000)
+
+/* What a 4 KiB leaf split out of a 2 MiB one keeps. */
+#define	PTE_SPLIT_KEEP		(PTE_P | PTE_RW | PTE_US | PTE_PWT | PTE_PCD | \
+				 PTE_G | PTE_NX)
+
+#define	SIZE_2M			((uint64_t)1 << 21)
 
 /*
  * Per-pmap state.  Lock key:
  *	(c) const after pmap_create / pmap_bootstrap
  *	(p) protected by pm_lock
+ *	(a) atomic
  *
  * The kernel pmap is the singleton initialised by pmap_bootstrap from
  * the live CR3; user pmaps come from pmap_create, which says what they
  * share with it.
+ *
+ * pm_active is the set of CPUs with this pmap in CR3 -- who can hold its
+ * translations, since without PCIDs a CR3 load drops a task's (non-global)
+ * entries.  The kernel pmap's is not kept: its mappings are global and
+ * every online CPU holds them.
  */
 struct pmap {
 	struct spinlock	 pm_lock;
@@ -67,6 +86,7 @@ struct pmap {
 	uint64_t	 pm_leafs;		/* (p) live 4 KiB leaves     */
 	uint64_t	 pm_intermediates;	/* (p) intermediate tables   */
 	bool		 pm_is_kernel;		/* (c) skip teardown        */
+	cpuset_t	 pm_active;		/* (a) CPUs with it loaded  */
 };
 
 static struct pmap	 kernel_pmap_store = {
@@ -83,6 +103,15 @@ struct pmap		*kernel_pmap = &kernel_pmap_store;
  * that now belongs to someone else.  There is no remote invalidate, so the
  * other CPUs have to be asked to do it themselves.
  *
+ * Who is asked: for the kernel pmap, every online CPU; for a task's, the
+ * CPUs in its active set.  The set is read after the page tables are
+ * written, with a full fence between, and pmap_activate adds a CPU before
+ * loading CR3: a CPU the read misses walks the new tables.  A task running
+ * on one CPU -- nearly all of them -- costs no message at all.
+ *
+ * What they are asked: up to PMAP_BATCH_VAS pages, or everything.  A batch
+ * (pmap_batch_*) collects a range's pages so that it goes as one request.
+ *
  * Asking by interrupt alone deadlocks, because every spinlock here disables
  * interrupts: CPU A holds a pmap's lock and waits for B's acknowledgement
  * while B spins for that lock with interrupts off.  So a request is
@@ -92,24 +121,33 @@ struct pmap		*kernel_pmap = &kernel_pmap_store;
  * request twice, once each way, so it acknowledges by storing the number,
  * which is idempotent, not by decrementing a counter.
  *
- * One request at a time, under tlb_lock; a per-CPU queue is not worth its
- * state at this CPU count.  Every online CPU is asked, including ones that
- * never had the pmap loaded.  Narrowing that needs a mask of CPUs with the
- * pmap active, kept by pmap_activate and the switch -- worth it only if
- * pmap_stats says so.
+ * One request at a time, under tlb_lock.  A CPU that is not a target still
+ * stores the number; reading a later request's fields by mistake (its
+ * sender may publish while this one looks) costs at most a spare flush.
  */
 #define	TLB_WAIT_US		100000	/* absent, not merely slow          */
 #define	TLB_LATE_MAX_LINES	8	/* say so, but do not flood         */
 
+struct tlb_req {
+	cpuset_t	tr_targets;		/* who must answer           */
+	unsigned int	tr_nva;			/* pages, unless tr_all      */
+	bool		tr_all;			/* the whole TLB             */
+	bool		tr_global;		/* kernel entries, G set     */
+	uint64_t	tr_va[PMAP_BATCH_VAS];
+};
+
 static struct spinlock	 tlb_lock = SPINLOCK_INIT("tlb-shootdown");
 static volatile uint64_t tlb_gen;	/* (tlb_lock) request serial number */
-static volatile uint64_t tlb_va;	/* (tlb_lock) the page to forget    */
+static struct tlb_req	 tlb_req;	/* (tlb_lock) the one out now       */
 static uint64_t		 tlb_requests;	/* (tlb_lock) shootdowns sent       */
 static uint64_t		 tlb_ipis;	/* (tlb_lock) messages that left    */
+static uint64_t		 tlb_pages;	/* (tlb_lock) pages they named      */
+static uint64_t		 tlb_alls;	/* (tlb_lock) whole-TLB requests    */
 static uint64_t		 tlb_wait_us;	/* (tlb_lock) total spent waiting   */
 static uint64_t		 tlb_wait_max_us; /* (tlb_lock) the worst one       */
 static uint64_t		 tlb_late;	/* (tlb_lock) never acknowledged    */
 static uint64_t		 tlb_late_lines;/* (tlb_lock) ...of them, printed   */
+static uint64_t		 tlb_local;	/* (a) told nobody: no one else had it */
 static uint64_t		 tlb_by_ipi;	/* (a) answered by the interrupt    */
 static uint64_t		 tlb_by_poll;	/* (a) answered from a spin loop    */
 
@@ -117,18 +155,39 @@ static uint64_t		 tlb_by_poll;	/* (a) answered from a spin loop    */
 static struct spinlock	 dev_lock = SPINLOCK_INIT("pmap-dev");
 static uint64_t		 dev_next = PMAP_DEV_BASE;	/* (dev_lock)  */
 
+/* The image's bounds (linker.ld); the direct map makes them physical too. */
+extern char	__kernel_start[];
+extern char	__text_start[];
+extern char	__rodata_start[];
+extern char	__data_start[];
+extern char	__kernel_end[];
+
+extern char	boot_stack_guard[];
+KSTACK_GUARD(kg_boot_stack, boot_stack_guard, 1, 0, "the boot stack");
+
+/* What pmap_bootstrap did to the image, for pmap_stats and the selftest. */
+static unsigned int	kimage_guards;		/* (c) */
+static bool		kimage_protected;	/* (c) */
+
 static uint64_t	*table_va(uint64_t pte);
 static bool	 pmap_tlb_apply(void);
-static void	 pmap_invlpg_local(uint64_t va);
-static void	 pmap_shootdown(uint64_t va);
+static void	 tlb_flush_local(const uint64_t *va, unsigned int n, bool all,
+		    bool global);
+static void	 tlb_invalidate(struct pmap *pm, const uint64_t *va,
+		    unsigned int n, bool all);
 static void	 pmap_tlb_ipi(struct trapframe *tf);
 static uint64_t	*ensure_table(struct pmap *pm, uint64_t *parent, size_t idx,
-		    bool user);
-static uint64_t	 leaf_flags(uint32_t prot);
+		    bool user, bool *promoted);
+static uint64_t	 leaf_flags(const struct pmap *pm, uint32_t prot);
 static bool	 pmap_enter_locked(struct pmap *pm, uint64_t va, uint64_t pa,
-		    uint32_t flags);
-static bool	 pmap_remove_locked(struct pmap *pm, uint64_t va);
+		    uint32_t flags, uint64_t *oldp);
+static uint64_t	 pmap_remove_locked(struct pmap *pm, uint64_t va);
 static uint64_t	 pmap_extract_locked(struct pmap *pm, uint64_t va);
+static uint64_t	*direct_pd(void);
+static uint64_t	*direct_pte(uint64_t va, bool split);
+static bool	 direct_split(uint64_t *pd, size_t idx);
+static void	 pmap_protect_kernel(void);
+static void	 pmap_batch_note(struct pmap_batch *b, uint64_t va);
 
 static inline size_t
 pml4_idx(uint64_t va)
@@ -161,12 +220,15 @@ pt_idx(uint64_t va)
 void
 pmap_bootstrap(void)
 {
+	unsigned int	i;
 
 	kernel_pmap->pm_pml4_pa = rcr3() & PTE_PA_MASK;
 	kernel_pmap->pm_pml4    =
 	    (uint64_t *)pmm_kva_from_pa(kernel_pmap->pm_pml4_pa);
 	kernel_pmap->pm_intermediates = 0;
 	kernel_pmap->pm_leafs         = 0;
+	for (i = 0; i < MAXCPU; i++)
+		cpus[i].cp_pmap = kernel_pmap;
 
 	/*
 	 * boot.S sets CR0.WP.  With it clear, read-only binds ring 3 only and
@@ -177,14 +239,18 @@ pmap_bootstrap(void)
 	    "pmap_bootstrap: CR0.WP is clear -- ring 0 ignores read-only");
 
 	/*
-	 * The device window's PDPT, now, before pmap_create first copies
-	 * PML4[1..511]: an entry made later would be missing from every task
-	 * created before it.
+	 * The upper-half slots every task shares, now, before pmap_create
+	 * first copies PML4[1..511]: an entry made later would be missing from
+	 * every task created before it.
 	 */
 	if (ensure_table(kernel_pmap, kernel_pmap->pm_pml4,
-	    pml4_idx(PMAP_DEV_BASE), false) == NULL)
+	    pml4_idx(PMAP_DEV_BASE), false, NULL) == NULL)
 		panic("pmap_bootstrap: no page for the device window");
+	if (ensure_table(kernel_pmap, kernel_pmap->pm_pml4,
+	    pml4_idx(PMAP_KSTACK_BASE), false, NULL) == NULL)
+		panic("pmap_bootstrap: no page for the kernel stacks");
 
+	pmap_protect_kernel();
 	pmap_tlb_init();
 
 	kprintf("pmap: kernel CR3 = 0x%llx (PML4 at %p), CR0.WP on\n",
@@ -270,6 +336,7 @@ pmap_create(void)
 	pm->pm_leafs         = 0;
 	pm->pm_intermediates = 1;	/* the PDPT we just allocated */
 	pm->pm_is_kernel     = false;
+	cpuset_zero(&pm->pm_active);
 	return (pm);
 }
 
@@ -282,6 +349,10 @@ pmap_create(void)
  * tables the kernel is still using (the LAPIC's, at 0xFEE00000, under
  * slot 3).  Freeing them would leave the kernel reaching the APIC through
  * recycled memory.
+ *
+ * No CPU may have it loaded: one that did could walk the freed tables.  A
+ * task is destroyed with its last thread, long after that thread's CPU
+ * switched to another pmap, so the active set is empty by then.
  */
 void
 pmap_destroy(struct pmap *pm)
@@ -298,6 +369,8 @@ pmap_destroy(struct pmap *pm)
 		return;
 	if (pm->pm_is_kernel)
 		panic("pmap_destroy: attempt to destroy kernel_pmap");
+	KASSERT(cpuset_empty(&pm->pm_active),
+	    "pmap_destroy: a CPU still has this pmap loaded");
 
 	kern_pdpt0  = NULL;
 	kern_pml4_e = kernel_pmap->pm_pml4[0];
@@ -340,16 +413,23 @@ pmap_destroy(struct pmap *pm)
 	kfree(pm);
 }
 
+/*
+ * The one-page forms: the invalidation, if the change needs one, happens
+ * before the call returns, still under pm_lock.
+ */
 bool
 pmap_enter(struct pmap *pm, uint64_t va, uint64_t pa, uint32_t flags)
 {
-	bool	ok;
+	uint64_t	old;
+	bool		ok;
 
 	if (pm == NULL)
 		return (false);
 
 	spin_lock(&pm->pm_lock);
-	ok = pmap_enter_locked(pm, va, pa, flags);
+	ok = pmap_enter_locked(pm, va, pa, flags, &old);
+	if (ok && old != 0)
+		tlb_invalidate(pm, &va, 1, false);
 	spin_unlock(&pm->pm_lock);
 
 	return (ok);
@@ -358,16 +438,18 @@ pmap_enter(struct pmap *pm, uint64_t va, uint64_t pa, uint32_t flags)
 bool
 pmap_remove(struct pmap *pm, uint64_t va)
 {
-	bool	ok;
+	uint64_t	old;
 
 	if (pm == NULL)
 		return (false);
 
 	spin_lock(&pm->pm_lock);
-	ok = pmap_remove_locked(pm, va);
+	old = pmap_remove_locked(pm, va);
+	if (old != 0)
+		tlb_invalidate(pm, &va, 1, false);
 	spin_unlock(&pm->pm_lock);
 
-	return (ok);
+	return (old != 0);
 }
 
 uint64_t
@@ -385,15 +467,36 @@ pmap_extract(struct pmap *pm, uint64_t va)
 	return (pa);
 }
 
+/*
+ * The set before the load, the load before the clear.  Set first: a
+ * shootdown that reads the set without this CPU wrote its tables before
+ * the read, so before the CR3 load below, which then walks them.  Clear
+ * last: until CR3 changes this CPU can still use the old pmap's entries.
+ */
 void
 pmap_activate(struct pmap *pm)
 {
+	struct cpu	*cp;
+	struct pmap	*old;
+	unsigned int	 me;
 
 	if (pm == NULL)
 		return;
-	if ((rcr3() & PTE_PA_MASK) == pm->pm_pml4_pa)
+	KASSERT((read_rflags() & RFLAGS_IF) == 0,
+	    "pmap_activate: interrupts on -- the CPU could change under it");
+
+	cp  = curcpu();
+	old = cp->cp_pmap != NULL ? cp->cp_pmap : kernel_pmap;
+	if (old == pm)
 		return;
+	me = cp->cp_id;
+
+	if (!pm->pm_is_kernel)
+		cpuset_atomic_set(&pm->pm_active, me);
 	load_cr3(pm->pm_pml4_pa);
+	cp->cp_pmap = pm;
+	if (!old->pm_is_kernel)
+		cpuset_atomic_clr(&old->pm_active, me);
 }
 
 uint64_t
@@ -460,38 +563,453 @@ pmap_kextract(uint64_t va)
 	return (pmap_extract(kernel_pmap, va));
 }
 
-static void
-pmap_invlpg_local(uint64_t va)
-{
+/* ---- the direct map's protection --------------------------------------- */
 
-	invlpg(va);
+bool
+pmap_kprotect(uint64_t va, uint64_t len, uint32_t prot)
+{
+	struct pmap_batch	 b;
+	uint64_t		*pte;
+	uint64_t		 end;
+	uint64_t		 v;
+	bool			 ok;
+
+	end = (va + len + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+	va &= ~(uint64_t)PAGE_MASK;
+	if (end <= va || end > PMM_HARD_CAP_BYTES)
+		return (false);
+
+	ok = true;
+	pmap_batch_init(&b, kernel_pmap);
+	spin_lock(&kernel_pmap->pm_lock);
+	for (v = va; v < end; v += PAGE_SIZE) {
+		/*
+		 * A split changes the page size under every CPU; the batch
+		 * then has to forget the whole TLB, not just these pages.
+		 */
+		if ((direct_pd()[pd_idx(v)] & PTE_PS) != 0)
+			b.pb_all = true;
+		pte = direct_pte(v, true);
+		if (pte == NULL) {
+			ok = false;
+			break;
+		}
+		*pte = prot == 0 ? 0 : v | leaf_flags(kernel_pmap, prot);
+		pmap_batch_note(&b, v);
+	}
+	spin_unlock(&kernel_pmap->pm_lock);
+	pmap_batch_finish(&b);
+	return (ok);
+}
+
+uint32_t
+pmap_kprot(uint64_t va)
+{
+	uint64_t	*pd;
+	uint64_t	*pt;
+	uint64_t	 e;
+	uint32_t	 prot;
+
+	if (va >= PMM_HARD_CAP_BYTES)
+		return (0);
+	pd = direct_pd();
+	if (pd == NULL)
+		return (0);
+	e = pd[pd_idx(va)];
+	if ((e & PTE_P) != 0 && (e & PTE_PS) == 0) {
+		pt = table_va(e);
+		e  = pt[pt_idx(va)];
+	}
+	if ((e & PTE_P) == 0)
+		return (0);
+	prot = VM_PROT_READ;
+	if ((e & PTE_RW) != 0)
+		prot |= VM_PROT_WRITE;
+	if ((e & PTE_NX) == 0)
+		prot |= VM_PROT_EXEC;
+	return (prot);
+}
+
+/* The PD under PML4[0] / PDPT[0]: the boot map's, every task's too. */
+static uint64_t *
+direct_pd(void)
+{
+	uint64_t	e;
+
+	e = kernel_pmap->pm_pml4[0];
+	if ((e & PTE_P) == 0 || (e & PTE_PS) != 0)
+		return (NULL);
+	e = table_va(e)[0];
+	if ((e & PTE_P) == 0 || (e & PTE_PS) != 0)
+		return (NULL);
+	return (table_va(e));
 }
 
 /*
- * Carry out the outstanding invalidation, if this CPU has not already.
+ * One 2 MiB page becomes a table of 512 4 KiB ones with the same frames
+ * and rights, which nobody can tell apart until a leaf is changed.  The
+ * caller then invalidates the old large entry everywhere.
+ */
+static bool
+direct_split(uint64_t *pd, size_t idx)
+{
+	uint64_t	*pt;
+	uint64_t	 e;
+	uint64_t	 pa;
+	uint64_t	 keep;
+	size_t		 i;
+
+	e = pd[idx];
+	if ((e & PTE_P) == 0 || (e & PTE_PS) == 0)
+		return (true);
+
+	pa = pmm_alloc_page();
+	if (pa == PA_INVALID)
+		return (false);
+	pt   = (uint64_t *)pmm_kva_from_pa(pa);
+	keep = e & PTE_SPLIT_KEEP;
+	for (i = 0; i < 512; i++)
+		pt[i] = ((e & PDE_2M_PA_MASK) + (uint64_t)i * PAGE_SIZE) | keep;
+
+	/* Intermediates grant everything; the leaves decide. */
+	pd[idx] = pa | PTE_P | PTE_RW;
+	kernel_pmap->pm_intermediates++;
+	return (true);
+}
+
+/* The 4 KiB entry for a direct-map VA, splitting its 2 MiB page if asked. */
+static uint64_t *
+direct_pte(uint64_t va, bool split)
+{
+	uint64_t	*pd;
+	uint64_t	 e;
+
+	pd = direct_pd();
+	if (pd == NULL || va >= PMM_HARD_CAP_BYTES)
+		return (NULL);
+	e = pd[pd_idx(va)];
+	if ((e & PTE_P) == 0)
+		return (NULL);
+	if ((e & PTE_PS) != 0) {
+		if (!split || !direct_split(pd, pd_idx(va)))
+			return (NULL);
+		e = pd[pd_idx(va)];
+	}
+	return (&table_va(e)[pt_idx(va)]);
+}
+
+/*
+ * The boot map, narrowed.  boot.S made all of the first GiB writable and
+ * executable, page zero included, so the kernel could overwrite its own
+ * text, run its heap, and read through NULL without a fault.  Now:
+ *
+ *	page zero			not mapped
+ *	[kernel_start, text)		r--	(boot headers)
+ *	[text, rodata)			r-x
+ *	[rodata, data)			r--
+ *	everything else			rw-	(data, bss, heap, low memory)
+ *	KSTACK_GUARD pages		not mapped
+ *
+ * The 2 MiB pages under the image are split; the rest of the GiB stays in
+ * 2 MiB pages, rw- and global.  The AP trampoline, the one place code runs
+ * from outside the text, is made executable by mp.c while it is needed.
+ *
+ * Boot CPU only, before any AP: the flush is a CR3 reload, and CR4.PGE goes
+ * on after it so that no stale global entry survives.
+ */
+static void
+pmap_protect_kernel(void)
+{
+	const struct kstack_guard *const *gp;
+	const struct kstack_guard	*g;
+	uint64_t			*pd;
+	uint64_t			*pte;
+	uint64_t			 text, rodata, data, kend;
+	uint64_t			 va;
+	uint64_t			 f;
+	size_t				 n2m;
+	size_t				 i, k;
+
+	pd = direct_pd();
+	if (pd == NULL)
+		panic("pmap: the boot map is not where boot.S puts it");
+
+	text   = (uint64_t)(uintptr_t)__text_start;
+	rodata = (uint64_t)(uintptr_t)__rodata_start;
+	data   = (uint64_t)(uintptr_t)__data_start;
+	kend   = (uint64_t)(uintptr_t)__kernel_end;
+	KASSERT((text | rodata | data | kend) % PAGE_SIZE == 0,
+	    "pmap: the image's sections are not page-aligned (linker.ld)");
+
+	n2m = (size_t)((kend + SIZE_2M - 1) / SIZE_2M);
+	for (i = 0; i < 512; i++) {
+		if ((pd[i] & PTE_P) == 0 || (pd[i] & PTE_PS) == 0)
+			panic("pmap: boot map entry %u is not a 2 MiB page",
+			    (unsigned int)i);
+		if (i >= n2m) {
+			pd[i] = (pd[i] & PDE_2M_PA_MASK) | PTE_P | PTE_RW |
+			    PTE_PS | PTE_G | PTE_NX;
+			continue;
+		}
+		if (!direct_split(pd, i))
+			panic("pmap: no page to split the boot map");
+	}
+
+	for (va = 0; va < n2m * SIZE_2M; va += PAGE_SIZE) {
+		if (va < PAGE_SIZE)
+			f = 0;
+		else if (va >= text && va < rodata)
+			f = PTE_P | PTE_G;
+		else if ((va >= (uint64_t)(uintptr_t)__kernel_start &&
+		    va < text) || (va >= rodata && va < data))
+			f = PTE_P | PTE_G | PTE_NX;
+		else
+			f = PTE_P | PTE_RW | PTE_G | PTE_NX;
+		pte = direct_pte(va, false);
+		*pte = f == 0 ? 0 : va | f;
+	}
+
+	kimage_guards = 0;
+	for (gp = __start_set_kstack_guards; gp < __stop_set_kstack_guards;
+	    gp++) {
+		g = *gp;
+		for (k = 0; k < g->kg_count; k++) {
+			va = (uint64_t)(uintptr_t)g->kg_first +
+			    (uint64_t)k * g->kg_stride;
+			KASSERT(va % PAGE_SIZE == 0 && va >= data && va < kend,
+			    "pmap: a guard page outside the image's data");
+			*direct_pte(va, false) = 0;
+			kimage_guards++;
+		}
+	}
+
+	load_cr3(rcr3());
+	if (cpu_has(CPUFEAT_PGE))
+		load_cr4(rcr4() | CR4_PGE);
+	kimage_protected = true;
+
+	kprintf("pmap: kernel image text 0x%llx-0x%llx r-x, rodata -0x%llx "
+	    "r--, data -0x%llx rw-; page 0 and %u guard page(s) unmapped; "
+	    "the rest of the direct map rw- in 2 MiB pages%s\n",
+	    (unsigned long long)text, (unsigned long long)rodata,
+	    (unsigned long long)data, (unsigned long long)kend,
+	    kimage_guards, cpu_has(CPUFEAT_PGE) ? ", global" : "");
+}
+
+/* ---- batches ------------------------------------------------------------- */
+
+void
+pmap_batch_init(struct pmap_batch *b, struct pmap *pm)
+{
+
+	b->pb_pm    = pm;
+	b->pb_nva   = 0;
+	b->pb_all   = false;
+	b->pb_nfree = 0;
+}
+
+static void
+pmap_batch_note(struct pmap_batch *b, uint64_t va)
+{
+
+	if (b->pb_all)
+		return;
+	if (b->pb_nva == PMAP_BATCH_VAS) {
+		b->pb_all = true;
+		return;
+	}
+	b->pb_va[b->pb_nva++] = va;
+}
+
+/* The invalidation, then the frames: in that order or not at all. */
+void
+pmap_batch_finish(struct pmap_batch *b)
+{
+	unsigned int	i;
+
+	if (b->pb_all || b->pb_nva != 0)
+		tlb_invalidate(b->pb_pm, b->pb_va, b->pb_nva, b->pb_all);
+	for (i = 0; i < b->pb_nfree; i++)
+		pmm_free_page(b->pb_free[i]);
+	b->pb_nva   = 0;
+	b->pb_all   = false;
+	b->pb_nfree = 0;
+}
+
+void
+pmap_batch_release(struct pmap_batch *b, uint64_t pa)
+{
+
+	if (b->pb_nfree == PMAP_BATCH_FREES)
+		pmap_batch_finish(b);
+	b->pb_free[b->pb_nfree++] = pa;
+}
+
+bool
+pmap_batch_remove(struct pmap_batch *b, uint64_t va, unsigned int flags)
+{
+	struct pmap	*pm;
+	uint64_t	 old;
+
+	pm = b->pb_pm;
+	spin_lock(&pm->pm_lock);
+	old = pmap_remove_locked(pm, va);
+	spin_unlock(&pm->pm_lock);
+	if (old == 0)
+		return (false);
+
+	pmap_batch_note(b, va);
+	if ((flags & PMAP_RELEASE) != 0)
+		pmap_batch_release(b, old & PTE_PA_MASK);
+	return (true);
+}
+
+bool
+pmap_batch_enter(struct pmap_batch *b, uint64_t va, uint64_t pa,
+    uint32_t prot)
+{
+	struct pmap	*pm;
+	uint64_t	 old;
+	bool		 ok;
+
+	pm = b->pb_pm;
+	spin_lock(&pm->pm_lock);
+	ok = pmap_enter_locked(pm, va, pa, prot, &old);
+	spin_unlock(&pm->pm_lock);
+	if (ok && old != 0)
+		pmap_batch_note(b, va);
+	return (ok);
+}
+
+size_t
+pmap_remove_range(struct pmap *pm, uint64_t sva, uint64_t eva,
+    unsigned int flags)
+{
+	struct pmap_batch	b;
+	uint64_t		va;
+	size_t			n;
+
+	if (pm == NULL)
+		return (0);
+	n = 0;
+	pmap_batch_init(&b, pm);
+	for (va = sva & ~(uint64_t)PAGE_MASK; va < eva; va += PAGE_SIZE)
+		if (pmap_batch_remove(&b, va, flags))
+			n++;
+	pmap_batch_finish(&b);
+	return (n);
+}
+
+size_t
+pmap_protect_range(struct pmap *pm, uint64_t sva, uint64_t eva,
+    uint32_t prot)
+{
+	struct pmap_batch	b;
+	uint64_t		va;
+	uint64_t		pa;
+	uint64_t		old;
+	size_t			n;
+	bool			ok;
+
+	if (pm == NULL)
+		return (0);
+	n = 0;
+	pmap_batch_init(&b, pm);
+	for (va = sva & ~(uint64_t)PAGE_MASK; va < eva; va += PAGE_SIZE) {
+		/*
+		 * One hold for the look and the rewrite: a remove between
+		 * them would have its frame mapped again after it was freed.
+		 */
+		spin_lock(&pm->pm_lock);
+		pa = pmap_extract_locked(pm, va);
+		ok = pa != PA_INVALID && pmap_enter_locked(pm, va,
+		    pa & ~(uint64_t)PAGE_MASK, prot, &old);
+		spin_unlock(&pm->pm_lock);
+		if (!ok)
+			continue;
+		if (old != 0)
+			pmap_batch_note(&b, va);
+		n++;
+	}
+	pmap_batch_finish(&b);
+	return (n);
+}
+
+/* ---- TLB shootdown ------------------------------------------------------- */
+
+/*
+ * Everything, global entries too: toggling CR4.PGE is the one way short of
+ * INVPCID.  A CPU without PGE on yet (a parked AP) has no global entries,
+ * and a CR3 reload does.
+ */
+static void
+tlb_flush_everything(void)
+{
+	uint64_t	cr4;
+
+	cr4 = rcr4();
+	if ((cr4 & CR4_PGE) != 0) {
+		load_cr4(cr4 & ~CR4_PGE);
+		load_cr4(cr4);
+	} else
+		load_cr3(rcr3());
+}
+
+static void
+tlb_flush_local(const uint64_t *va, unsigned int n, bool all, bool global)
+{
+	unsigned int	i;
+
+	if (all) {
+		if (global)
+			tlb_flush_everything();
+		else
+			load_cr3(rcr3());
+		return;
+	}
+	for (i = 0; i < n; i++)
+		invlpg(va[i]);
+}
+
+/*
+ * Carry out the outstanding request, if this CPU has not already.
  *
  * Interrupts must be off, as they are for every caller (the IPI gate clears
  * IF; the spin loops have just disabled them): with them on, curcpu() can
  * change between the read and the store and credit the wrong CPU.  Two
  * loads and a compare when there is nothing to do, so cheap in a spin loop.
+ * True if this CPU was a target.
  */
 static bool
 pmap_tlb_apply(void)
 {
 	struct cpu	*cp;
 	uint64_t	 gen;
+	bool		 mine;
 
 	gen = __atomic_load_n(&tlb_gen, __ATOMIC_ACQUIRE);
 	cp  = curcpu();
 	if (cp->cp_tlb_gen == gen)
 		return (false);
 
-	/* The acquire above pairs with the sender's; tlb_va was set first. */
-	pmap_invlpg_local(tlb_va);
+	/* The acquire above pairs with the sender's; its fields came first. */
+	mine = cpuset_isset(&tlb_req.tr_targets, cp->cp_id);
+	if (mine)
+		tlb_flush_local(tlb_req.tr_va, tlb_req.tr_nva, tlb_req.tr_all,
+		    tlb_req.tr_global);
 
-	/* Release: the sender spins on this, so it must follow the invlpg. */
+	/*
+	 * A sender gave up on this CPU, and what it asked is gone: the
+	 * fields above were a later request's.  Tested after reading them: a
+	 * sender still holds tlb_lock, and so its request, until it has set
+	 * this.
+	 */
+	if (__atomic_exchange_n(&cp->cp_tlb_missed, 0, __ATOMIC_ACQ_REL) != 0)
+		tlb_flush_everything();
+
+	/* Release: the sender spins on this, so it must follow the flush. */
 	__atomic_store_n(&cp->cp_tlb_gen, gen, __ATOMIC_RELEASE);
-	return (true);
+	return (mine);
 }
 
 /*
@@ -518,38 +1036,81 @@ pmap_tlb_ipi(struct trapframe *tf)
 }
 
 /*
- * Ask every other online CPU to forget `va' and wait until all have.  The
- * wait is the point: the caller may free the page as soon as this returns.
+ * Forget `n' pages of `pm' (all of it if `all') here and on every CPU that
+ * may hold them, and return once all have: the caller may free a frame
+ * they named as soon as this returns.
  */
 static void
-pmap_shootdown(uint64_t va)
+tlb_invalidate(struct pmap *pm, const uint64_t *va, unsigned int n,
+    bool all)
 {
 	struct cpu	*me;
+	cpuset_t	 targets;
 	uint64_t	 gen;
 	uint64_t	 t0;
 	uint64_t	 us;
 	unsigned int	 present;
 	unsigned int	 sent;
 	unsigned int	 i;
+	bool		 global;
+
+	if (n > PMAP_BATCH_VAS)
+		all = true;
+	if (!all && n == 0)
+		return;
+	global = pm->pm_is_kernel;
+
+	preempt_disable();
+	me = curcpu();
+	if (global || me->cp_pmap == pm)
+		tlb_flush_local(va, n, all, global);
+
+	/*
+	 * The page tables were written above; who is online and who has the
+	 * pmap loaded is read below.
+	 */
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	if (cpu_online_count() < 2) {
+		preempt_enable();
+		return;
+	}
+	present = cpu_present_count();
+	if (global) {
+		cpuset_zero(&targets);
+		for (i = 0; i < present; i++)
+			if (&cpus[i] != me && cpus[i].cp_online != 0)
+				cpuset_set(&targets, i);
+	} else {
+		cpuset_atomic_load(&targets, &pm->pm_active);
+		cpuset_clr(&targets, me->cp_id);
+	}
+	if (cpuset_empty(&targets)) {
+		__atomic_fetch_add(&tlb_local, 1, __ATOMIC_RELAXED);
+		preempt_enable();
+		return;
+	}
 
 	spin_lock(&tlb_lock);
 
-	me      = curcpu();
-	present = cpu_present_count();
+	tlb_req.tr_targets = targets;
+	tlb_req.tr_all     = all;
+	tlb_req.tr_global  = global;
+	tlb_req.tr_nva     = all ? 0 : n;
+	for (i = 0; i < tlb_req.tr_nva; i++)
+		tlb_req.tr_va[i] = va[i];
 
 	/*
-	 * The sender marks itself done before publishing (pmap_invlpg already
-	 * ran invlpg here), keeping the invariant the poll relies on: no CPU
-	 * is ever behind on a generation it has already carried out.
+	 * The sender marks itself done before publishing (it flushed above,
+	 * or holds none of these), keeping the invariant the poll relies on:
+	 * no CPU is ever behind on a generation it has already carried out.
 	 */
-	tlb_va = va;
 	gen = tlb_gen + 1;
 	me->cp_tlb_gen = gen;
 	__atomic_store_n(&tlb_gen, gen, __ATOMIC_RELEASE);
 
 	sent = 0;
 	for (i = 0; i < present; i++) {
-		if (&cpus[i] == me || cpus[i].cp_online == 0)
+		if (!cpuset_isset(&targets, i))
 			continue;
 		if (lapic_ipi_vector(cpus[i].cp_lapic_id, INTR_VEC_TLB))
 			sent++;
@@ -557,26 +1118,30 @@ pmap_shootdown(uint64_t va)
 
 	t0 = tsc_read();
 	for (i = 0; i < present; i++) {
-		if (&cpus[i] == me || cpus[i].cp_online == 0)
+		if (!cpuset_isset(&targets, i))
 			continue;
 		while (__atomic_load_n(&cpus[i].cp_tlb_gen,
 		    __ATOMIC_ACQUIRE) != gen) {
 			if (tsc_to_us(tsc_read() - t0) > TLB_WAIT_US) {
 				/*
-				 * Give up, counted and named: that CPU may
-				 * keep the stale entry, but waiting for ever
-				 * on one that will not answer turns a wrong
-				 * mapping into a dead machine.
+				 * Give up, counted and named: that CPU keeps
+				 * the stale entry until it next looks, but
+				 * waiting for ever on one that will not
+				 * answer turns a wrong mapping into a dead
+				 * machine.
 				 */
+				__atomic_store_n(&cpus[i].cp_tlb_missed, 1,
+				    __ATOMIC_RELEASE);
 				tlb_late++;
 				if (tlb_late_lines < TLB_LATE_MAX_LINES) {
 					tlb_late_lines++;
 					kprintf("pmap: cpu %u did not "
-					    "acknowledge the invalidation of "
-					    "0x%llx in %u us -- it may still "
-					    "hold it\n", (unsigned int)i,
-					    (unsigned long long)va,
-					    (unsigned int)TLB_WAIT_US);
+					    "acknowledge an invalidation "
+					    "(%s, 0x%llx) in %u us -- it may "
+					    "still hold it\n", i,
+					    all ? "all" : "pages",
+					    (unsigned long long)(all ? 0 :
+					    va[0]), (unsigned int)TLB_WAIT_US);
 				}
 				break;
 			}
@@ -587,24 +1152,23 @@ pmap_shootdown(uint64_t va)
 
 	tlb_requests++;
 	tlb_ipis += sent;
+	if (all)
+		tlb_alls++;
+	else
+		tlb_pages += n;
 	tlb_wait_us += us;
 	if (us > tlb_wait_max_us)
 		tlb_wait_max_us = us;
 
 	spin_unlock(&tlb_lock);
+	preempt_enable();
 }
 
 void
 pmap_invlpg(uint64_t va)
 {
 
-	pmap_invlpg_local(va);
-
-	/* Nobody to tell until an AP is online; on one CPU this load is all. */
-	if (cpu_online_count() < 2)
-		return;
-
-	pmap_shootdown(va);
+	tlb_invalidate(kernel_pmap, &va, 1, false);
 }
 
 void
@@ -616,6 +1180,20 @@ pmap_tlb_init(void)
 }
 
 /*
+ * The other half of the sender's fence: cpu_mark_online ends in a locked
+ * add, so a sender that counted this CPU out wrote its tables before the
+ * flush here.
+ */
+void
+pmap_tlb_online(void)
+{
+
+	tlb_flush_everything();
+}
+
+/* ---- selftests ----------------------------------------------------------- */
+
+/*
  * Prove the round trip and time it.  Only the far CPU can store its
  * acknowledgement, after running our handler or poll, so an AP that never
  * left the trampoline, has a wrong IDT or a deaf APIC shows up here as a
@@ -623,9 +1201,13 @@ pmap_tlb_init(void)
  * invalidating it is harmless.
  */
 #define	TLB_TEST_ROUNDS		1000
+#define	TLB_TEST_PAGES		8	/* a range that fits one request */
+#define	TLB_TEST_MANY		48	/* and 40 more, which do not     */
+#define	TLB_TEST_VA		(PMAP_KSTACK_BASE + PMAP_KSTACK_SIZE - \
+				 (uint64_t)TLB_TEST_MANY * PAGE_SIZE)
 
-void
-pmap_tlb_selftest(void)
+static void
+pmap_tlb_selftest_rounds(void)
 {
 	uint64_t	req0;
 	uint64_t	us0;
@@ -633,12 +1215,6 @@ pmap_tlb_selftest(void)
 	uint64_t	us;
 	uint64_t	va;
 	unsigned int	i;
-
-	if (cpu_online_count() < 2) {
-		kprintf("tlb-shootdown: only one processor is running -- "
-		    "nothing to tell\n");
-		return;
-	}
 
 	req0  = tlb_requests;
 	us0   = tlb_wait_us;
@@ -671,6 +1247,239 @@ pmap_tlb_selftest(void)
 	    (unsigned long long)tlb_wait_max_us);
 }
 
+/* A task's pmap loaded on no CPU: changing it must tell nobody. */
+static void
+pmap_tlb_selftest_target(void)
+{
+	struct pmap	*pm;
+	uint64_t	 pa;
+	uint64_t	 req0;
+	uint64_t	 local0;
+	uint64_t	 va;
+
+	pm = pmap_create();
+	pa = pmm_alloc_page();
+	if (pm == NULL || pa == PA_INVALID) {
+		kprintf("tlb-target: FAIL no memory for the test\n");
+		if (pa != PA_INVALID)
+			pmm_free_page(pa);
+		pmap_destroy(pm);
+		return;
+	}
+	va     = 0x40000000ULL;	/* the user half */
+	req0   = tlb_requests;
+	local0 = __atomic_load_n(&tlb_local, __ATOMIC_RELAXED);
+
+	(void)pmap_enter(pm, va, pa, VM_PROT_READ | VM_PROT_USER);
+	(void)pmap_enter(pm, va, pa, VM_PROT_READ | VM_PROT_WRITE |
+	    VM_PROT_USER);
+	(void)pmap_remove(pm, va);
+	pmm_free_page(pa);
+	pmap_destroy(pm);
+
+	if (tlb_requests != req0 ||
+	    __atomic_load_n(&tlb_local, __ATOMIC_RELAXED) - local0 != 2)
+		kprintf("tlb-target: FAIL a pmap loaded nowhere cost %llu "
+		    "message(s)\n", (unsigned long long)(tlb_requests - req0));
+	else
+		kprintf("tlb-target: PASS a change to a task's pmap that no "
+		    "CPU has loaded sent no message\n");
+}
+
+/* A range goes as one request: pages when it fits, everything when not. */
+static void
+pmap_tlb_selftest_range(void)
+{
+	uint64_t	pa[TLB_TEST_MANY];
+	uint64_t	req0, pages0, alls0, late0;
+	size_t		removed;
+	unsigned int	i;
+	bool		ok;
+
+	ok = true;
+	for (i = 0; i < TLB_TEST_MANY; i++) {
+		pa[i] = pmm_alloc_page();
+		if (pa[i] == PA_INVALID ||
+		    !pmap_kenter(TLB_TEST_VA + (uint64_t)i * PAGE_SIZE, pa[i],
+		    VM_PROT_READ | VM_PROT_WRITE))
+			ok = false;
+	}
+	if (!ok) {
+		kprintf("tlb-range: FAIL could not map the test pages\n");
+		return;
+	}
+
+	req0   = tlb_requests;
+	pages0 = tlb_pages;
+	alls0  = tlb_alls;
+	late0  = tlb_late;
+	removed = pmap_remove_range(kernel_pmap, TLB_TEST_VA,
+	    TLB_TEST_VA + (uint64_t)TLB_TEST_PAGES * PAGE_SIZE, PMAP_RELEASE);
+	if (removed != TLB_TEST_PAGES || tlb_requests - req0 != 1 ||
+	    tlb_pages - pages0 != TLB_TEST_PAGES || tlb_late != late0) {
+		kprintf("tlb-range: FAIL %u pages took %llu request(s), "
+		    "%llu page(s), %llu late\n", (unsigned int)removed,
+		    (unsigned long long)(tlb_requests - req0),
+		    (unsigned long long)(tlb_pages - pages0),
+		    (unsigned long long)(tlb_late - late0));
+		return;
+	}
+
+	req0 = tlb_requests;
+	removed = pmap_remove_range(kernel_pmap,
+	    TLB_TEST_VA + (uint64_t)TLB_TEST_PAGES * PAGE_SIZE,
+	    TLB_TEST_VA + (uint64_t)TLB_TEST_MANY * PAGE_SIZE, PMAP_RELEASE);
+	if (removed != TLB_TEST_MANY - TLB_TEST_PAGES ||
+	    tlb_requests - req0 != 1 || tlb_alls - alls0 != 1 ||
+	    pmap_kextract(TLB_TEST_VA) != PA_INVALID) {
+		kprintf("tlb-range: FAIL %u pages past the batch took %llu "
+		    "request(s), %llu whole flush(es)\n", (unsigned int)removed,
+		    (unsigned long long)(tlb_requests - req0),
+		    (unsigned long long)(tlb_alls - alls0));
+		return;
+	}
+
+	kprintf("tlb-range: PASS %u kernel pages went in one request naming "
+	    "each, %u in one that flushed everything, all acknowledged\n",
+	    (unsigned int)TLB_TEST_PAGES,
+	    (unsigned int)(TLB_TEST_MANY - TLB_TEST_PAGES));
+}
+
+void
+pmap_tlb_selftest(void)
+{
+
+	if (cpu_online_count() < 2) {
+		kprintf("tlb-shootdown: only one processor is running -- "
+		    "nothing to tell\n");
+		return;
+	}
+	pmap_tlb_selftest_rounds();
+	pmap_tlb_selftest_target();
+	pmap_tlb_selftest_range();
+}
+
+static const uint8_t	pmap_ro_probe = 0x5A;	/* in .rodata */
+static uint8_t		pmap_data_probe[16];	/* in .bss    */
+
+static bool
+protect_check(const char *what, bool faulted, uint64_t err, uint64_t want,
+    unsigned int *bad)
+{
+
+	if (faulted && (err & want) == want)
+		return (true);
+	kprintf("kernel-wx: FAIL %s %s (err 0x%llx)\n", what,
+	    faulted ? "faulted the wrong way" : "did not fault",
+	    (unsigned long long)err);
+	(*bad)++;
+	return (false);
+}
+
+void
+pmap_protect_selftest(void)
+{
+	const struct kstack_guard *const *gp;
+	volatile uint8_t		 stack_probe[16];
+	uint8_t				*heap;
+	uint8_t				*ks;
+	uint64_t			 err;
+	unsigned int			 bad;
+	unsigned int			 nguard;
+	bool				 f;
+
+	if (!kimage_protected) {
+		kprintf("kernel-wx: FAIL the image was never protected\n");
+		return;
+	}
+	bad = 0;
+
+	/* The probe itself first: what is allowed must not fault. */
+	if (trap_probe(TRAP_PROBE_READ, (uintptr_t)pmap_protect_selftest,
+	    &err) || trap_probe(TRAP_PROBE_WRITE,
+	    (uintptr_t)pmap_data_probe, &err)) {
+		kprintf("kernel-wx: FAIL the probe faults where it may not\n");
+		return;
+	}
+
+	f = trap_probe(TRAP_PROBE_READ, 0, &err);
+	if (protect_check("a read of page zero", f, err, 0, &bad)) {
+		if ((err & PGEX_P) != 0) {
+			kprintf("kernel-wx: FAIL page zero is mapped, only "
+			    "protected\n");
+			bad++;
+		} else
+			kprintf("kernel-wx: PASS a read through NULL faults: "
+			    "page zero is not mapped\n");
+	}
+
+	f = trap_probe(TRAP_PROBE_WRITE, (uintptr_t)pmap_protect_selftest,
+	    &err);
+	if (protect_check("a write to kernel text", f, err, PGEX_P | PGEX_W,
+	    &bad)) {
+		f = trap_probe(TRAP_PROBE_WRITE, (uintptr_t)&pmap_ro_probe,
+		    &err);
+		if (protect_check("a write to kernel rodata", f, err,
+		    PGEX_P | PGEX_W, &bad))
+			kprintf("kernel-wx: PASS writes to kernel text and "
+			    "rodata fault\n");
+	}
+
+	pmap_data_probe[0] = 0xC3;		/* ret, should it run */
+	stack_probe[0]     = 0xC3;
+	heap = kmalloc(64);
+	if (heap == NULL) {
+		kprintf("kernel-wx: FAIL no memory for the heap probe\n");
+		bad++;
+	} else {
+		heap[0] = 0xC3;
+		f = trap_probe(TRAP_PROBE_EXEC, (uintptr_t)pmap_data_probe,
+		    &err);
+		if (protect_check("a call into kernel data", f, err,
+		    PGEX_P | PGEX_I, &bad)) {
+			f = trap_probe(TRAP_PROBE_EXEC,
+			    (uintptr_t)&stack_probe[0], &err);
+			if (protect_check("a call into a kernel stack", f, err,
+			    PGEX_P | PGEX_I, &bad)) {
+				f = trap_probe(TRAP_PROBE_EXEC,
+				    (uintptr_t)heap, &err);
+				if (protect_check("a call into the heap", f,
+				    err, PGEX_P | PGEX_I, &bad))
+					kprintf("kernel-wx: PASS data, a "
+					    "stack and the heap do not "
+					    "execute\n");
+			}
+		}
+		kfree(heap);
+	}
+
+	nguard = 0;
+	for (gp = __start_set_kstack_guards; gp < __stop_set_kstack_guards;
+	    gp++) {
+		f = trap_probe(TRAP_PROBE_READ, (uintptr_t)(*gp)->kg_first,
+		    &err);
+		if (!protect_check((*gp)->kg_what, f, err, 0, &bad))
+			continue;
+		nguard++;
+	}
+	ks = kstack_alloc(PAGE_SIZE * 4, "selftest", 0);
+	if (ks == NULL) {
+		kprintf("kernel-wx: FAIL no kernel stack for the guard probe\n");
+		bad++;
+	} else {
+		ks[0] = 1;			/* the stack itself is there */
+		f = trap_probe(TRAP_PROBE_READ, (uintptr_t)ks - 1, &err);
+		if (protect_check("the page under a kernel stack", f, err, 0,
+		    &bad))
+			nguard++;
+		kstack_free(ks, PAGE_SIZE * 4);
+	}
+	if (nguard != 0 && bad == 0)
+		kprintf("kernel-wx: PASS %u guard(s) under stacks fault: the "
+		    "boot stack's, the exception stacks', a kernel stack's\n",
+		    nguard);
+}
+
 void
 pmap_stats(void)
 {
@@ -687,14 +1496,13 @@ pmap_stats(void)
 	    (unsigned long long)inters,
 	    (unsigned long long)kernel_pmap->pm_pml4_pa);
 
-	/*
-	 * Shootdown cost: the total decides whether narrowing the audience is
-	 * worth doing.
-	 */
 	spin_lock(&tlb_lock);
-	kprintf("pmap: %llu shootdown(s), %llu message(s) sent, %llu ms "
-	    "waiting -- %llu us each, %llu us at worst%s\n",
+	kprintf("pmap: %llu shootdown(s) (%llu page(s), %llu whole), %llu "
+	    "message(s) sent, %llu ms waiting -- %llu us each, %llu us at "
+	    "worst%s\n",
 	    (unsigned long long)tlb_requests,
+	    (unsigned long long)tlb_pages,
+	    (unsigned long long)tlb_alls,
 	    (unsigned long long)tlb_ipis,
 	    (unsigned long long)(tlb_wait_us / 1000),
 	    (unsigned long long)(tlb_requests == 0 ? 0 :
@@ -703,8 +1511,9 @@ pmap_stats(void)
 	    tlb_late != 0 ? "  *** SOME WENT UNANSWERED ***" : "");
 	spin_unlock(&tlb_lock);
 
-	kprintf("pmap: %llu answered by the interrupt, %llu from inside a "
-	    "spin loop\n",
+	kprintf("pmap: %llu change(s) no other CPU had loaded; %llu answered "
+	    "by the interrupt, %llu from inside a spin loop\n",
+	    (unsigned long long)__atomic_load_n(&tlb_local, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&tlb_by_ipi, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&tlb_by_poll,
 	    __ATOMIC_RELAXED));
@@ -724,9 +1533,12 @@ table_va(uint64_t pte)
  * it from pmm and zero-clearing if it doesn't yet exist.  Refuses to
  * descend into a huge-page entry -- a caller asking for a finer
  * mapping over a hugepage is a bug and would corrupt the boot map.
+ * *promoted is set when an existing entry gained US, which a CPU may
+ * have cached without it.
  */
 static uint64_t *
-ensure_table(struct pmap *pm, uint64_t *parent, size_t idx, bool user)
+ensure_table(struct pmap *pm, uint64_t *parent, size_t idx, bool user,
+    bool *promoted)
 {
 	uint64_t	 e, pa;
 	uint64_t	*tbl;
@@ -744,7 +1556,8 @@ ensure_table(struct pmap *pm, uint64_t *parent, size_t idx, bool user)
 		 */
 		if (user && (e & PTE_US) == 0) {
 			parent[idx] |= PTE_US;
-			pmap_invlpg((uint64_t)(uintptr_t)parent);
+			if (promoted != NULL)
+				*promoted = true;
 		}
 		return (table_va(e));
 	}
@@ -767,7 +1580,7 @@ ensure_table(struct pmap *pm, uint64_t *parent, size_t idx, bool user)
 }
 
 static uint64_t
-leaf_flags(uint32_t prot)
+leaf_flags(const struct pmap *pm, uint32_t prot)
 {
 	uint64_t	f;
 
@@ -780,75 +1593,112 @@ leaf_flags(uint32_t prot)
 		f |= PTE_US;
 	if (prot & PMAP_NOCACHE)
 		f |= PTE_PCD | PTE_PWT;
-	if (prot & PMAP_GLOBAL)
+	if ((prot & PMAP_GLOBAL) || pm->pm_is_kernel)
 		f |= PTE_G;
 
 	return (f);
 }
 
+/*
+ * A task's pmap owns what hangs under its private PDPT where the kernel's
+ * own is empty (pmap_create).  Every other table it reaches is the kernel's,
+ * shared by all and, since the image was split to 4K pages, fine enough to
+ * take a leaf: not this pmap's to write.
+ */
 static bool
-pmap_enter_locked(struct pmap *pm, uint64_t va, uint64_t pa, uint32_t prot)
+pmap_owns(const struct pmap *pm, uint64_t va)
+{
+	uint64_t	e;
+
+	if (pm->pm_is_kernel)
+		return (true);
+	if (va >= (uint64_t)1 << 39)
+		return (false);
+	e = kernel_pmap->pm_pml4[0];
+	return ((table_va(e)[pdpt_idx(va)] & PTE_P) == 0);
+}
+
+/*
+ * Install the leaf.  *oldp is what the change leaves for some CPU to
+ * forget: the replaced entry if one was present, or, if only an
+ * intermediate gained US, a non-zero token; 0 if nothing.
+ */
+static bool
+pmap_enter_locked(struct pmap *pm, uint64_t va, uint64_t pa, uint32_t prot,
+    uint64_t *oldp)
 {
 	uint64_t	*pdpt, *pd, *pt;
 	uint64_t	 old;
 	bool		 user;
+	bool		 promoted;
 
 	KASSERT((va & PAGE_MASK) == 0, "pmap_enter: unaligned VA");
 	KASSERT((pa & PAGE_MASK) == 0, "pmap_enter: unaligned PA");
 
-	user = (prot & VM_PROT_USER) != 0;
+	*oldp    = 0;
+	user     = (prot & VM_PROT_USER) != 0;
+	promoted = false;
+	if (!pmap_owns(pm, va))
+		return (false);
 
-	pdpt = ensure_table(pm, pm->pm_pml4, pml4_idx(va), user);
+	pdpt = ensure_table(pm, pm->pm_pml4, pml4_idx(va), user, &promoted);
 	if (pdpt == NULL)
 		return (false);
 
-	pd = ensure_table(pm, pdpt, pdpt_idx(va), user);
+	pd = ensure_table(pm, pdpt, pdpt_idx(va), user, &promoted);
 	if (pd == NULL)
 		return (false);
 
-	pt = ensure_table(pm, pd, pd_idx(va), user);
+	pt = ensure_table(pm, pd, pd_idx(va), user, &promoted);
 	if (pt == NULL)
 		return (false);
 
 	old = pt[pt_idx(va)];
-	pt[pt_idx(va)] = (pa & PTE_PA_MASK) | leaf_flags(prot);
+	pt[pt_idx(va)] = (pa & PTE_PA_MASK) | leaf_flags(pm, prot);
 
 	if (old & PTE_P)
-		pmap_invlpg(va);
-	else
+		*oldp = old;
+	else {
 		pm->pm_leafs++;
-
+		/* invlpg on any address drops the cached intermediates. */
+		if (promoted)
+			*oldp = PTE_US;
+	}
 	return (true);
 }
 
-static bool
+/* Clear the leaf; returns the entry it held, 0 if none was present. */
+static uint64_t
 pmap_remove_locked(struct pmap *pm, uint64_t va)
 {
 	uint64_t	*pdpt, *pd, *pt;
 	uint64_t	 e;
 
+	if (!pmap_owns(pm, va))
+		return (0);
+
 	e = pm->pm_pml4[pml4_idx(va)];
 	if ((e & PTE_P) == 0 || (e & PTE_PS) != 0)
-		return (false);
+		return (0);
 	pdpt = table_va(e);
 
 	e = pdpt[pdpt_idx(va)];
 	if ((e & PTE_P) == 0 || (e & PTE_PS) != 0)
-		return (false);
+		return (0);
 	pd = table_va(e);
 
 	e = pd[pd_idx(va)];
 	if ((e & PTE_P) == 0 || (e & PTE_PS) != 0)
-		return (false);
+		return (0);
 	pt = table_va(e);
 
-	if ((pt[pt_idx(va)] & PTE_P) == 0)
-		return (false);
+	e = pt[pt_idx(va)];
+	if ((e & PTE_P) == 0)
+		return (0);
 
 	pt[pt_idx(va)] = 0;
-	pmap_invlpg(va);
 	pm->pm_leafs--;
-	return (true);
+	return (e);
 }
 
 static uint64_t
@@ -875,7 +1725,7 @@ pmap_extract_locked(struct pmap *pm, uint64_t va)
 	if ((e & PTE_P) == 0)
 		return (PA_INVALID);
 	if (e & PTE_PS) {				/* 2 MiB huge page */
-		pa = (e & PTE_PA_MASK) | (va & 0x1FFFFFULL);
+		pa = (e & PDE_2M_PA_MASK) | (va & 0x1FFFFFULL);
 		return (pa);
 	}
 	pt = table_va(e);

@@ -16,6 +16,7 @@
 #include "kmem.h"
 #include "kprintf.h"
 #include "panic.h"
+#include "pmm.h"
 #include "port.h"
 #include "sched.h"
 #include "spinlock.h"
@@ -197,6 +198,7 @@ disk_io(unsigned int unit, bool write, uint64_t lba, uint32_t count,
 	uint8_t		*p;
 	size_t		 bytes;
 	size_t		 i;
+	uint64_t	 total;
 	uint32_t	 done;
 	uint32_t	 run;
 	int		 rv;
@@ -212,6 +214,16 @@ disk_io(unsigned int unit, bool write, uint64_t lba, uint32_t count,
 	p = buf;
 	bounce = NULL;
 	misaligned = ((uintptr_t)buf & (dk->dk_align - 1)) != 0;
+	/*
+	 * A DMA driver gives the buffer's frames to the device, so it must
+	 * be direct-map memory.  A kernel stack is not (kstack.h), and a
+	 * buffer on one goes through the bounce like an odd address does.
+	 */
+	total = (uint64_t)count * DISK_SECTOR_BYTES;
+	if ((dk->dk_flags & DISK_F_DMA) != 0 &&
+	    ((uint64_t)(uintptr_t)buf >= PMM_HARD_CAP_BYTES ||
+	    PMM_HARD_CAP_BYTES - (uint64_t)(uintptr_t)buf < total))
+		misaligned = true;
 	if (misaligned) {
 		run = count < dk->dk_max_sectors ? count : dk->dk_max_sectors;
 		bounce = kmalloc((size_t)run * DISK_SECTOR_BYTES);

@@ -138,6 +138,29 @@ void		trap_nmi_selftest(void);
  */
 void		trap_ist_selftest(void);
 
+/*
+ * Touch kernel address `va' once, catching the #PF instead of dying of it:
+ * true if it faulted, with the error code in *errp.  A write stores back
+ * the byte it read; an exec calls `va', which must hold a RET should the
+ * call go through.  For selftests and, later, for anything that must look
+ * at memory it cannot trust -- a debugger's peek.
+ */
+enum trap_probe_kind {
+	TRAP_PROBE_READ,
+	TRAP_PROBE_WRITE,
+	TRAP_PROBE_EXEC
+};
+
+bool		trap_probe(enum trap_probe_kind kind, uintptr_t va,
+		    uint64_t *errp);
+
+/*
+ * Copy up to `len' bytes from kernel address `va', stopping at the first
+ * that is not there; returns how many were copied.  For code that reads on
+ * a corpse's word -- the backtrace, the autopsy's code bytes, ddb's x.
+ */
+size_t		trap_peek(uintptr_t va, void *buf, size_t len);
+
 #endif /* !__ASSEMBLER__ */
 
 #endif /* !_MACHINE_TRAP_H_ */

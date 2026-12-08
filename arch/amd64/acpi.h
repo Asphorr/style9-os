@@ -24,6 +24,12 @@
  */
 
 /*
+ * Note where the EBDA is, from the BIOS data area in page zero, before
+ * pmap_bootstrap unmaps that page.  The RSDP scan starts there.
+ */
+void		acpi_early_init(void);
+
+/*
  * Find the MADT and register every usable processor in it.  Needs only the
  * boot identity map; safe with interrupts off.  Returns false if there is
  * no RSDP or no valid MADT, in which case only the running processor is

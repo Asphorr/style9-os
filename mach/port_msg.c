@@ -988,17 +988,9 @@ static void
 recv_rollback_ool(struct task *to, uint64_t landing_va,
     size_t installed_pages, size_t total_aligned)
 {
-	size_t	i;
 
-	for (i = 0; i < installed_pages; i++) {
-		uint64_t	va = landing_va + (uint64_t)i * PAGE_SIZE;
-		uint64_t	pa;
-
-		pa = pmap_extract(to->t_pmap, va);
-		(void)pmap_remove(to->t_pmap, va);
-		if (pa != PA_INVALID)
-			pmm_free_page(pa);
-	}
+	(void)pmap_remove_range(to->t_pmap, landing_va,
+	    landing_va + (uint64_t)installed_pages * PAGE_SIZE, PMAP_RELEASE);
 	if (total_aligned > 0)
 		(void)vm_map_remove(to->t_map, landing_va, total_aligned);
 }

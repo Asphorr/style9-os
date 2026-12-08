@@ -13,6 +13,7 @@
 #include "fpu.h"
 #include "kmem.h"
 #include "kprintf.h"
+#include "kstack.h"
 #include "panic.h"
 #include "port_internal.h"
 #include "sched.h"
@@ -151,16 +152,16 @@ thread_create(struct task *t, void (*entry)(void *), void *arg,
 	if (th == NULL)
 		return (NULL);
 
-	kstack = kmalloc(THREAD_DEFAULT_KSTACK);
-	if (kstack == NULL) {
-		kfree(th);
-		return (NULL);
-	}
-
 	spin_init(&th->th_lock, "thread");
 	spin_lock(&threads_lock);
 	th->th_id = next_thread_id++;
 	spin_unlock(&threads_lock);
+
+	kstack = kstack_alloc(THREAD_DEFAULT_KSTACK, "thread", th->th_id);
+	if (kstack == NULL) {
+		kfree(th);
+		return (NULL);
+	}
 
 	th->th_name              = name != NULL ? name : "(anon)";
 	th->th_task              = t;

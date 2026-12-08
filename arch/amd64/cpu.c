@@ -66,6 +66,8 @@ cpu_bsp_init(void)
  *			   that CPU and two processes share a "private" page.
  *	no CR4.OSFXSR	-- #UD on the first FXRSTOR, i.e. the first context
  *			   switch.
+ *	no CR4.PGE	-- the kernel's entries are flushed at every CR3
+ *			   load there: correct, only slower.
  *	no CR4.SMAP	-- kernel dereferences of user pointers do not fault,
  *			   on that CPU only.
  *	no EFER.SCE	-- #UD on the first system call made there.
@@ -86,10 +88,17 @@ cpu_state_init(void)
 {
 
 	/*
-	 * CR0.WP: ring 0 obeys the read-only bit.  The trampoline sets only
-	 * what it must, so an AP arrives without it.
+	 * CR0.WP: ring 0 obeys the read-only bit.  aptramp.S already set it
+	 * on the way into C; said again here, where the rest is.
 	 */
 	load_cr0(rcr0() | CR0_WP);
+
+	/*
+	 * Global pages, as on the boot CPU (pmap_bootstrap): the kernel's
+	 * entries then survive the CR3 load of every switch between tasks.
+	 */
+	if (cpu_has(CPUFEAT_PGE))
+		load_cr4(rcr4() | CR4_PGE);
 
 	fpu_init_cpu();
 	smap_init_cpu();

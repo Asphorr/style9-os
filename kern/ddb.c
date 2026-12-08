@@ -20,6 +20,7 @@
 #include "sched.h"
 #include "task.h"
 #include "thread.h"
+#include "trap.h"
 #include "tty.h"
 #include "vm.h"
 #include "witness.h"
@@ -207,15 +208,15 @@ ddb_regs(const struct trapframe *tf)
 }
 
 /*
- * x <addr> [<count>] -- byte dump.  Refuses anything past the 1 GiB boot
- * identity map, so a wild address cannot fault inside the debugger.
+ * x <addr> [<count>] -- byte dump, through trap_peek: a wild address is
+ * reported, not faulted on inside the debugger.
  */
 static void
 ddb_examine(const char *args)
 {
 	uint64_t	addr, count;
-	uint8_t		*p;
 	size_t		i;
+	uint8_t		b;
 
 	args = skip_ws(args);
 	if (parse_hex(args, &addr) <= 0) {
@@ -234,19 +235,18 @@ ddb_examine(const char *args)
 	if (count > 1024)
 		count = 1024;
 
-	if (addr + count > 0x40000000ULL) {
-		kprintf("ddb: refusing to read past identity map (>1 GiB)\n");
-		return;
-	}
-
-	p = (uint8_t *)(uintptr_t)addr;
+	/* Anywhere, a thread's stack included; what is not mapped says so. */
 	for (i = 0; i < count; i++) {
 		if ((i % 16) == 0) {
 			if (i != 0)
 				tty_putc('\n');
 			kprintf("  0x%016lx: ", (unsigned long)(addr + i));
 		}
-		kprintf("%02x ", p[i]);
+		if (trap_peek((uintptr_t)(addr + i), &b, 1) != 1) {
+			kprintf("(not mapped)");
+			break;
+		}
+		kprintf("%02x ", b);
 	}
 	tty_putc('\n');
 }

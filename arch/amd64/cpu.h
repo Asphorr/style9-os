@@ -56,6 +56,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+struct pmap;
 struct thread;
 
 /* Cache-line aligned so CPUs updating their own counters share no line. */
@@ -93,6 +94,22 @@ struct cpu {
 	 * See pmap_tlb_poll.
 	 */
 	volatile uint64_t	 cp_tlb_gen;		/* (a)              */
+
+	/*
+	 * Set by a sender that gave up waiting for this CPU.  The request it
+	 * missed can no longer be read, so its next look forgets everything.
+	 */
+	volatile uint32_t	 cp_tlb_missed;		/* (a)              */
+
+	/* The pmap in this CPU's CR3 (pmap_activate). */
+	struct pmap		*cp_pmap;		/* (i)              */
+
+	/*
+	 * Where a kernel #PF resumes while trap_probe touches an address it
+	 * expects may fault, and the error code it saw.  Zero otherwise.
+	 */
+	uint64_t		 cp_onfault;		/* (i)              */
+	uint64_t		 cp_probe_err;		/* (i)              */
 
 	volatile int		 cp_preempt_count;	/* (i) see sched.h  */
 	volatile int		 cp_need_resched;	/* (i)              */

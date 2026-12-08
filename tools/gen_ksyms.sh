@@ -22,6 +22,9 @@ if [ -z "$1" ]; then
 fi
 
 nm -n "$1" | awk '
+# Without this the first symbol lands in addr[""] and entry 0 comes out as
+# a bare ".quad 0x".
+BEGIN { n = 0 }
 # Keep only T (text), R (rodata), D (data), B (bss) globals.  Skip
 # A (absolute) -- those carry sizes/constants rather than addresses
 # and would corrupt the sorted-by-addr lookup.  Require the address

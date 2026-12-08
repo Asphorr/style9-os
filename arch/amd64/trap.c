@@ -27,6 +27,7 @@
 #include "intr.h"
 #include "kprintf.h"
 #include "ksym.h"
+#include "kstack.h"
 #include "lapic.h"
 #include "msr.h"
 #include "panic.h"
@@ -354,22 +355,34 @@ trap_mc(struct trapframe *tf)
 /*
  * Said before the panic: where the stack was, and whose.  A #DF in the
  * kernel is nearly always a stack that ran out, the #PF that should have
- * reported it having had nowhere to push.
+ * reported it having had nowhere to push.  That #PF's address is still in
+ * CR2, and lies in the guard under the stack that overflowed (kstack.h).
+ *
+ * CR2 is believed only next to the stack pointer: a #DF that no #PF led to
+ * leaves there whatever the last fault did, a selftest's probe of a guard
+ * page included.
  */
 static void
 trap_df(const struct trapframe *tf)
 {
 	struct thread	*th;
+	uint64_t	 cr2;
 	uintptr_t	 lo;
 	uintptr_t	 hi;
 
 	preempt_disable();		/* see trap_panic */
+	cr2 = rcr2();
+	kprintf("\n*** double fault: cr2 0x%llx\n", (unsigned long long)cr2);
+	if (cr2 + PAGE_SIZE > tf->tf_rsp && cr2 < tf->tf_rsp + PAGE_SIZE)
+		(void)kstack_explain(cr2);
+	else
+		(void)kstack_explain(tf->tf_rsp);
 	th = current_thread;
 	if (th != NULL && th->th_kstack_base != NULL) {
 		lo = (uintptr_t)th->th_kstack_base;
 		hi = lo + th->th_kstack_size;
-		kprintf("\n*** double fault in thread %s: rsp 0x%llx, its kernel "
-		    "stack [0x%llx, 0x%llx)\n",
+		kprintf("*** in thread %s: rsp 0x%llx, its kernel stack "
+		    "[0x%llx, 0x%llx)\n",
 		    th->th_name != NULL ? th->th_name : "?",
 		    (unsigned long long)tf->tf_rsp, (unsigned long long)lo,
 		    (unsigned long long)hi);
@@ -413,10 +426,20 @@ static bool
 trap_pf(struct trapframe *tf)
 {
 	struct task	*t;
+	struct cpu	*cp;
 	uint64_t	 cr2;
 	bool		 from_user;
 	bool		 write;
 	int		 rv;
+
+	/* A probe expected this one: resume where it said (trap_probe). */
+	cp = curcpu();
+	if ((tf->tf_cs & 3) == 0 && cp->cp_onfault != 0) {
+		cp->cp_probe_err = tf->tf_err;
+		tf->tf_rip = cp->cp_onfault;
+		cp->cp_onfault = 0;
+		return (true);
+	}
 
 	/*
 	 * A protection violation means the page is there and the access was
@@ -491,6 +514,7 @@ trap_panic(const struct trapframe *tf)
 {
 	const char	*ring;
 	uint8_t		 code[RIP_DUMP_BYTES];
+	uint64_t	 cr2;
 	unsigned int	 ncode;
 	bool		 from_user;
 
@@ -500,6 +524,7 @@ trap_panic(const struct trapframe *tf)
 	 * interrupt stack, which the next fault on this CPU would reuse.
 	 */
 	preempt_disable();
+	cr2       = rcr2();	/* before rip_bytes, whose peek may fault */
 	from_user = (tf->tf_cs & 3) == 3;
 	ring      = from_user ? "ring 3 (user)" : "ring 0 (kernel)";
 	ncode     = rip_bytes((uint64_t)tf->tf_rip, from_user, code);
@@ -513,8 +538,7 @@ trap_panic(const struct trapframe *tf)
 	tty_set_attr(TTY_ATTR(TTY_LIGHT_GRAY, TTY_BLACK));
 
 	if (tf->tf_trapno == T_PF) {
-		kprintf("cr2=0x%016lx  (faulting VA)\n",
-		    (unsigned long)rcr2());
+		kprintf("cr2=0x%016lx  (faulting VA)\n", (unsigned long)cr2);
 		pf_print_err((uint64_t)tf->tf_err);
 	}
 
@@ -824,11 +848,13 @@ pf_print_err(uint64_t err)
 /*
  * Copy up to RIP_DUMP_BYTES at the faulting RIP into `buf' without
  * faulting again; returns the count, 0 when nothing there may be read.  A
- * kernel RIP is read only inside the identity map, [0, VM_USER_VA_LO).  A
- * user RIP, and only one that faulted in ring 3, is read only from pages
- * present in the task's pmap: an instruction-fetch fault, or a RIP in the
- * last bytes of a mapping, would otherwise fault in here and turn a user
- * fault into a panic.  The copy stops at the first page not present.
+ * kernel RIP may be anything -- a call through NULL, a jump into a guard
+ * page -- and is read through trap_peek, which stops where memory does; a
+ * ring-3 fault at a kernel address is not read at all.  A user RIP, and
+ * only one that faulted in ring 3, is read only from pages present in the
+ * task's pmap: an instruction-fetch fault, or a RIP in the last bytes of a
+ * mapping, would otherwise fault in here and turn a user fault into a
+ * panic.  The copy stops at the first page not present.
  *
  * Called before the autopsy takes the console: pmap_extract takes
  * pm_lock, and the shootdown path prints under pm_lock.
@@ -840,31 +866,30 @@ rip_bytes(uint64_t rip, bool from_user, uint8_t *buf)
 	struct pmap	*pm;
 	unsigned int	 i;
 	unsigned int	 n;
-	bool		 is_user;
 
 	n = RIP_DUMP_BYTES;
-	is_user = rip >= VM_USER_VA_LO && rip < VM_USER_VA_HI;
-	if (is_user) {
-		if (!from_user || current_thread == NULL ||
-		    current_thread->th_task == NULL)
+	if (rip < VM_USER_VA_LO || rip >= VM_USER_VA_HI) {
+		/* Ring 3 chose that address and ran nothing there. */
+		if (from_user)
 			return (0);
-		pm = current_thread->th_task->t_pmap;
-		if (pm == NULL || pmap_extract(pm, rip) == PA_INVALID)
-			return (0);
-		if (pmap_extract(pm, rip + n - 1) == PA_INVALID)
-			n = (unsigned int)(PAGE_SIZE - (rip & (PAGE_SIZE - 1)));
-	} else if (rip > VM_USER_VA_LO - n) {
-		return (0);
+		return ((unsigned int)trap_peek((uintptr_t)rip, buf, n));
 	}
+
+	if (!from_user || current_thread == NULL ||
+	    current_thread->th_task == NULL)
+		return (0);
+	pm = current_thread->th_task->t_pmap;
+	if (pm == NULL || pmap_extract(pm, rip) == PA_INVALID)
+		return (0);
+	if (pmap_extract(pm, rip + n - 1) == PA_INVALID)
+		n = (unsigned int)(PAGE_SIZE - (rip & (PAGE_SIZE - 1)));
 
 	/* A user-VA read needs the SMAP bracket, kept off the console. */
 	p = (const uint8_t *)(uintptr_t)rip;
-	if (is_user)
-		smap_user_access_begin();
+	smap_user_access_begin();
 	for (i = 0; i < n; i++)
 		buf[i] = p[i];
-	if (is_user)
-		smap_user_access_end();
+	smap_user_access_end();
 	return (n);
 }
 
@@ -1026,4 +1051,108 @@ trap_nmi_selftest(void)
 	    "stack and returned%s\n", me, mc_banks != 0 ?
 	    "; INT 18 ran on the #MC stack, which saw no machine check in "
 	    "progress and returned too" : "");
+}
+
+/* ---- probes ------------------------------------------------------------ */
+
+/*
+ * One instruction between arming cp_onfault and clearing it, interrupts
+ * off throughout so no handler of theirs can fault into the probe's
+ * recovery.  The exec form calls: a fault on the fetch leaves the return
+ * address pushed, which the recovery pops.
+ */
+bool
+trap_probe(enum trap_probe_kind kind, uintptr_t va, uint64_t *errp)
+{
+	struct cpu	*cp;
+	uint64_t	 faulted;
+	bool		 s;
+
+	s  = intr_save_disable();
+	cp = curcpu();
+	cp->cp_probe_err = 0;
+	faulted = 0;
+	switch (kind) {
+	case TRAP_PROBE_READ:
+		__asm __volatile(
+		    "leaq 1f(%%rip), %%rax\n\t"
+		    "movq %%rax, %%gs:%c[of]\n\t"
+		    "movb (%[va]), %%al\n\t"
+		    "jmp 2f\n"
+		    "1:\tmovq $1, %[f]\n"
+		    "2:\tmovq $0, %%gs:%c[of]"
+		    : [f] "+r" (faulted)
+		    : [va] "r" (va), [of] "i" (offsetof(struct cpu, cp_onfault))
+		    : "rax", "memory");
+		break;
+	case TRAP_PROBE_WRITE:
+		__asm __volatile(
+		    "leaq 1f(%%rip), %%rax\n\t"
+		    "movq %%rax, %%gs:%c[of]\n\t"
+		    "movb (%[va]), %%al\n\t"
+		    "movb %%al, (%[va])\n\t"
+		    "jmp 2f\n"
+		    "1:\tmovq $1, %[f]\n"
+		    "2:\tmovq $0, %%gs:%c[of]"
+		    : [f] "+r" (faulted)
+		    : [va] "r" (va), [of] "i" (offsetof(struct cpu, cp_onfault))
+		    : "rax", "memory");
+		break;
+	case TRAP_PROBE_EXEC:
+		__asm __volatile(
+		    "leaq 1f(%%rip), %%rax\n\t"
+		    "movq %%rax, %%gs:%c[of]\n\t"
+		    "call *%[va]\n\t"
+		    "jmp 2f\n"
+		    "1:\taddq $8, %%rsp\n\t"
+		    "movq $1, %[f]\n"
+		    "2:\tmovq $0, %%gs:%c[of]"
+		    : [f] "+r" (faulted)
+		    : [va] "r" (va), [of] "i" (offsetof(struct cpu, cp_onfault))
+		    : "rax", "memory");
+		break;
+	}
+	*errp = cp->cp_probe_err;
+	intr_restore(s);
+	return (faulted != 0);
+}
+
+/*
+ * A byte at a time, each its own probe.  A non-canonical address is a #GP,
+ * which no recovery here catches, so it is refused first.
+ */
+size_t
+trap_peek(uintptr_t va, void *buf, size_t len)
+{
+	uint8_t		*dst;
+	uint64_t	 faulted;
+	uint64_t	 val;
+	int64_t		 top;
+	size_t		 i;
+	bool		 s;
+
+	dst = buf;
+	for (i = 0; i < len; i++) {
+		top = (int64_t)(va + i) >> 47;
+		if (top != 0 && top != -1)
+			break;
+		faulted = 0;
+		s = intr_save_disable();
+		__asm __volatile(
+		    "leaq 1f(%%rip), %%rax\n\t"
+		    "movq %%rax, %%gs:%c[of]\n\t"
+		    "movzbl (%[va]), %%eax\n\t"
+		    "jmp 2f\n"
+		    "1:\tmovq $1, %[f]\n"
+		    "2:\tmovq $0, %%gs:%c[of]"
+		    : [f] "+r" (faulted), "=&a" (val)
+		    : [va] "r" (va + i),
+		      [of] "i" (offsetof(struct cpu, cp_onfault))
+		    : "memory");
+		intr_restore(s);
+		if (faulted != 0)
+			break;
+		dst[i] = (uint8_t)val;
+	}
+	return (i);
 }

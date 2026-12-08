@@ -127,6 +127,7 @@ OBJS	= \
 	$(OBJDIR)/trap.o	\
 	$(OBJDIR)/pit.o		\
 	$(OBJDIR)/pmap.o	\
+	$(OBJDIR)/kstack.o	\
 	$(OBJDIR)/smap.o	\
 	$(OBJDIR)/fpu.o		\
 	$(OBJDIR)/syscall_entry.o \
@@ -314,11 +315,15 @@ $(OBJDIR)/%.elf: $(OBJDIR)/%.user.o $(LIB_OBJS) $(USER_DIR)/user.ld
 
 # Wrap each user ELF as a kernel-linkable object so the kernel sees
 # _binary_<name>_elf_start / _end symbols.  --rename-section parks the
-# bytes in .rodata so they are read-only at runtime.  cd $(OBJDIR) so
-# objcopy doesn't bake the obj/ prefix into the symbol names.
+# bytes in .rodata, read-only in the kernel's page tables (pmap.h); the
+# flags say so in the ELF too, which objcopy's default (writable, as
+# .data was) would not.  cd $(OBJDIR) so objcopy doesn't bake the obj/
+# prefix into the symbol names.
+BLOB_FLAGS = alloc,load,readonly,data,contents
+
 $(OBJDIR)/%_elf.o: $(OBJDIR)/%.elf
 	cd $(OBJDIR) && $(OBJCOPY) -I binary -O elf64-x86-64 -B i386	\
-	    --rename-section .data=.rodata.$*_elf			\
+	    --rename-section .data=.rodata.$*_elf,$(BLOB_FLAGS)	\
 	    --set-section-alignment .data=4096				\
 	    $*.elf $*_elf.o
 
@@ -760,7 +765,7 @@ $(OBJDIR)/libreadline.8.dylib: $(OBJDIR)/libreadline.dwn.o \
 # _binary_libSystem_B_dylib_{start,end} from the input file name.
 $(OBJDIR)/libSystem_dylib.o: $(OBJDIR)/libSystem.B.dylib
 	cd $(OBJDIR) && $(OBJCOPY) -I binary -O elf64-x86-64 -B i386	\
-	    --rename-section .data=.rodata.libSystem_dylib		\
+	    --rename-section .data=.rodata.libSystem_dylib,$(BLOB_FLAGS) \
 	    --set-section-alignment .data=4096	\
 	    libSystem.B.dylib libSystem_dylib.o
 
@@ -768,7 +773,7 @@ $(OBJDIR)/libSystem_dylib.o: $(OBJDIR)/libSystem.B.dylib
 # _binary_libgmp_10_dylib_{start,end} from the file name "libgmp.10.dylib".
 $(OBJDIR)/libgmp_dylib.o: $(OBJDIR)/libgmp.10.dylib
 	cd $(OBJDIR) && $(OBJCOPY) -I binary -O elf64-x86-64 -B i386	\
-	    --rename-section .data=.rodata.libgmp_dylib			\
+	    --rename-section .data=.rodata.libgmp_dylib,$(BLOB_FLAGS)	\
 	    --set-section-alignment .data=4096		\
 	    libgmp.10.dylib libgmp_dylib.o
 
@@ -776,7 +781,7 @@ $(OBJDIR)/libgmp_dylib.o: $(OBJDIR)/libgmp.10.dylib
 # _binary_libedit_3_dylib_{start,end} from the file name "libedit.3.dylib".
 $(OBJDIR)/libedit_dylib.o: $(OBJDIR)/libedit.3.dylib
 	cd $(OBJDIR) && $(OBJCOPY) -I binary -O elf64-x86-64 -B i386	\
-	    --rename-section .data=.rodata.libedit_dylib		\
+	    --rename-section .data=.rodata.libedit_dylib,$(BLOB_FLAGS) \
 	    --set-section-alignment .data=4096		\
 	    libedit.3.dylib libedit_dylib.o
 
@@ -784,13 +789,13 @@ $(OBJDIR)/libedit_dylib.o: $(OBJDIR)/libedit.3.dylib
 # _binary_libreadline_8_dylib_*).
 $(OBJDIR)/libz_dylib.o: $(OBJDIR)/libz.1.dylib
 	cd $(OBJDIR) && $(OBJCOPY) -I binary -O elf64-x86-64 -B i386	\
-	    --rename-section .data=.rodata.libz_dylib			\
+	    --rename-section .data=.rodata.libz_dylib,$(BLOB_FLAGS)	\
 	    --set-section-alignment .data=4096		\
 	    libz.1.dylib libz_dylib.o
 
 $(OBJDIR)/libreadline_dylib.o: $(OBJDIR)/libreadline.8.dylib
 	cd $(OBJDIR) && $(OBJCOPY) -I binary -O elf64-x86-64 -B i386	\
-	    --rename-section .data=.rodata.libreadline_dylib		\
+	    --rename-section .data=.rodata.libreadline_dylib,$(BLOB_FLAGS) \
 	    --set-section-alignment .data=4096		\
 	    libreadline.8.dylib libreadline_dylib.o
 
@@ -807,7 +812,7 @@ $(OBJDIR)/libreadline_dylib.o: $(OBJDIR)/libreadline.8.dylib
 # to, which the "borrowed / copied" counters at boot will report.
 $(OBJDIR)/%_macho.o: $(OBJDIR)/%.macho
 	cd $(OBJDIR) && $(OBJCOPY) -I binary -O elf64-x86-64 -B i386	\
-	    --rename-section .data=.rodata.$*_macho			\
+	    --rename-section .data=.rodata.$*_macho,$(BLOB_FLAGS)	\
 	    --set-section-alignment .data=4096		\
 	    $*.macho $*_macho.o
 
@@ -829,7 +834,7 @@ $(OBJDIR)/%.9.txt: docs/man/%.9 | $(OBJDIR)
 
 $(OBJDIR)/%_man.o: $(OBJDIR)/%.9.txt
 	cd $(OBJDIR) && $(OBJCOPY) -I binary -O elf64-x86-64 -B i386	\
-	    --rename-section .data=.rodata.$*_man			\
+	    --rename-section .data=.rodata.$*_man,$(BLOB_FLAGS)		\
 	    $*.9.txt $*_man.o
 
 #

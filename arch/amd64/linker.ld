@@ -34,20 +34,31 @@ SECTIONS
 		KEEP(*(.note.Xen*))
 	} : note : text
 
+	/*
+	 * Each of text, rodata and data starts on a page, and pmap_bootstrap
+	 * maps the pages by these bounds: text r-x, rodata r--, the rest rw-.
+	 */
 	.text ALIGN(4K) : {
+		__text_start = .;
 		*(.text*)
 	} : text
 
 	.rodata ALIGN(4K) : {
+		__rodata_start = .;
 		*(.rodata*)
-		/* Linker sets: arrays of pointers each file adds to (pci.h). */
+		/* Linker sets: arrays each file adds to (pci.h, kstack.h). */
 		. = ALIGN(8);
 		__start_set_pci_drivers = .;
 		KEEP(*(set_pci_drivers))
 		__stop_set_pci_drivers = .;
+		. = ALIGN(8);
+		__start_set_kstack_guards = .;
+		KEEP(*(set_kstack_guards))
+		__stop_set_kstack_guards = .;
 	} : rodata
 
 	.data ALIGN(4K) : {
+		__data_start = .;
 		*(.data*)
 	} : data
 
@@ -71,6 +82,7 @@ SECTIONS
 		__bss_end = .;
 	} : data
 
+	. = ALIGN(4K);
 	__kernel_end = .;
 
 	/DISCARD/ : {

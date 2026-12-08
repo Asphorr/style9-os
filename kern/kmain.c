@@ -35,6 +35,7 @@
 #include "kbd_drv.h"
 #include "kmem.h"
 #include "kprintf.h"
+#include "kstack.h"
 #include "memmap.h"
 #include "mp.h"
 #include "mutex.h"
@@ -194,6 +195,9 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	/* Every AP has its TSS by now, and the APIC can send an NMI. */
 	trap_ist_selftest();
 	trap_nmi_selftest();
+
+	/* With guard stacks in place on every CPU. */
+	pmap_protect_selftest();
 
 	kmain_memory_smoke();
 	kmain_run_tests();
@@ -502,6 +506,8 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 		disk_stats();
 		ahci_stats();
 		intr_stats();
+		pmap_stats();
+		kstack_stats();
 		kmem_stats();
 	}
 
@@ -642,7 +648,8 @@ kmain_run_tests(void)
  *		After this, pmm_alloc_page works.
  *
  *	pmap	record the live CR3 (the boot identity map) as
- *		kernel_pmap's root; no mappings are touched.
+ *		kernel_pmap's root, and narrow that map: the image W^X,
+ *		page zero and the stack guards unmapped, global pages.
  *
  *	kmem	initialise empty buckets; first kmalloc() will pull a
  *		page from pmm on demand.
@@ -657,6 +664,9 @@ kmain_memory(uint32_t mb_magic, uint32_t mb_info)
 
 	memmap_init(mb_magic, mb_info);
 	memmap_print();
+
+	/* The last reader of page zero, which pmap_bootstrap unmaps. */
+	acpi_early_init();
 
 	pmm_init();
 	pmap_bootstrap();

@@ -69,7 +69,7 @@ struct thread {
 	 */
 	uint64_t		 th_rsp_save;
 
-	void			*th_kstack_base;	/* kmalloc'd or pmm */
+	void			*th_kstack_base;	/* kstack_alloc'd   */
 	size_t			 th_kstack_size;
 	bool			 th_kstack_owned;	/* free on reap?    */
 
@@ -287,7 +287,8 @@ struct thread {
  * scheduler assigns to it.
  */
 
-#define	THREAD_DEFAULT_KSTACK	(16 * 1024)	/* 4 pages */
+/* 4 pages, over a guard (kstack.h) */
+#define	THREAD_DEFAULT_KSTACK	(16 * 1024)
 
 void		thread_subsystem_init(void);
 

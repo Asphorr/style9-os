@@ -14,6 +14,7 @@
 #include "gdt.h"
 #include "kmem.h"
 #include "kprintf.h"
+#include "kstack.h"
 #include "mp.h"
 #include "panic.h"
 #include "pmap.h"
@@ -1155,7 +1156,7 @@ sched_reap_zombies(void)
 		    "reap: thread still noted on an object's waiter list");
 
 		if (z->th_kstack_owned && z->th_kstack_base != NULL)
-			kfree(z->th_kstack_base);
+			kstack_free(z->th_kstack_base, z->th_kstack_size);
 
 		task_detach_thread(t, z);
 		kfree(z);

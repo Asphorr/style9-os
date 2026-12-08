@@ -21,6 +21,7 @@
  * 0xE0000-0xFFFFF.
  */
 #define	ACPI_EBDA_PTR		0x40E
+#define	ACPI_EBDA_LOW		0x80000	/* a pointer below it is junk */
 #define	ACPI_BIOS_LOW		0xE0000
 #define	ACPI_BIOS_HIGH		0x100000
 #define	ACPI_RSDP_ALIGN		16
@@ -219,12 +220,13 @@ acpi_sum_ok(const void *p, size_t len)
  * The tables are read through the boot identity map (PMM_HARD_CAP_BYTES,
  * 1 GiB).  Every physical address taken from a table is checked against it
  * before use; firmware keeps them low in practice, but nothing promises it.
+ * Page zero is in that GiB and not mapped.
  */
 static bool
 acpi_in_identity_map(uint64_t pa, size_t len)
 {
 
-	if (pa == 0 || len == 0)
+	if (pa < PAGE_SIZE || len == 0)
 		return (false);
 	if (pa >= PMM_HARD_CAP_BYTES)
 		return (false);
@@ -268,6 +270,21 @@ acpi_scan_window(uint64_t base, uint64_t end)
 	return (NULL);
 }
 
+/*
+ * The EBDA's real-mode segment, the word at 0x40E (0x9FC0 means physical
+ * 0x9FC00).  Read before pmap_bootstrap unmaps page zero, which is where
+ * the BIOS data area lives.
+ */
+static uint64_t		acpi_ebda;		/* (c) 0: none */
+
+void
+acpi_early_init(void)
+{
+
+	acpi_ebda = (uint64_t)(acpi_peek8(ACPI_EBDA_PTR) |
+	    ((uint32_t)acpi_peek8(ACPI_EBDA_PTR + 1) << 8)) << 4;
+}
+
 static const struct acpi_rsdp *
 acpi_find_rsdp(void)
 {
@@ -275,17 +292,15 @@ acpi_find_rsdp(void)
 	uint64_t			 ebda;
 
 	/*
-	 * EBDA first, then the BIOS region.  The word at 0x40E is a real-mode
-	 * segment (0x9FC0 means physical 0x9FC00), read through acpi_peek8.
+	 * EBDA first, then the BIOS region.  The EBDA sits at the top of
+	 * conventional memory; a junk pointer could name page zero, which is
+	 * no longer mapped.
 	 */
-	if (acpi_in_identity_map(ACPI_EBDA_PTR, 2)) {
-		ebda = (uint64_t)(acpi_peek8(ACPI_EBDA_PTR) |
-		    ((uint32_t)acpi_peek8(ACPI_EBDA_PTR + 1) << 8)) << 4;
-		if (ebda >= 0x400 && ebda < ACPI_BIOS_LOW) {
-			rp = acpi_scan_window(ebda, ebda + 1024);
-			if (rp != NULL)
-				return (rp);
-		}
+	ebda = acpi_ebda;
+	if (ebda >= ACPI_EBDA_LOW && ebda < ACPI_BIOS_LOW) {
+		rp = acpi_scan_window(ebda, ebda + 1024);
+		if (rp != NULL)
+			return (rp);
 	}
 
 	return (acpi_scan_window(ACPI_BIOS_LOW, ACPI_BIOS_HIGH));

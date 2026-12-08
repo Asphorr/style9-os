@@ -126,8 +126,8 @@ void
 vm_map_release_anon(struct vm_map *map, struct pmap *pm)
 {
 	struct vm_map_entry	*e;
+	struct pmap_batch	 b;
 	uint64_t		 va;
-	uint64_t		 pa;
 
 	if (map == NULL || pm == NULL)
 		return;
@@ -137,19 +137,16 @@ vm_map_release_anon(struct vm_map *map, struct pmap *pm)
 	 * task's only thread running this.  An anonymous entry may own one
 	 * of several references to a frame, so each present leaf is
 	 * unmapped and its reference dropped; pmm frees the frame with its
-	 * last one.
+	 * last one.  One batch: the references go after the invalidation.
 	 */
+	pmap_batch_init(&b, pm);
 	for (e = map->vm_head; e != NULL; e = e->vme_next) {
 		if ((e->vme_flags & VME_F_ANON) == 0)
 			continue;
-		for (va = e->vme_start; va < e->vme_end; va += VM_PAGE_SIZE) {
-			pa = pmap_extract(pm, va);
-			if (pa == PA_INVALID)
-				continue;
-			(void)pmap_remove(pm, va);
-			pmm_free_page(pa);
-		}
+		for (va = e->vme_start; va < e->vme_end; va += VM_PAGE_SIZE)
+			(void)pmap_batch_remove(&b, va, PMAP_RELEASE);
 	}
+	pmap_batch_finish(&b);
 }
 
 bool
@@ -158,8 +155,6 @@ vm_map_release(struct vm_map *map, struct pmap *pm,
 {
 	struct vm_map_entry	*e;
 	uint64_t		 end;
-	uint64_t		 pa;
-	uint64_t		 v;
 	uint64_t		 covered;
 	bool			 cut;
 
@@ -220,13 +215,7 @@ vm_map_release(struct vm_map *map, struct pmap *pm,
 		vm_n_rel_whole++;
 	spin_unlock(&map->vm_lock);
 
-	for (v = va; v < end; v += VM_PAGE_SIZE) {
-		pa = pmap_extract(pm, v);
-		if (pa == PA_INVALID)
-			continue;
-		(void)pmap_remove(pm, v);
-		pmm_free_page(pa);
-	}
+	(void)pmap_remove_range(pm, va, end, PMAP_RELEASE);
 
 	(void)vm_map_remove(map, va, size);
 	return (true);
@@ -261,12 +250,14 @@ vm_map_fork_share(struct vm_map *src, struct pmap *src_pm,
     struct vm_map *dst, struct pmap *dst_pm)
 {
 	struct vm_map_entry	*e;
+	struct pmap_batch	 b;
 	uint64_t		 pa;
 	uint64_t		 va;
 	uint8_t			 flags;
 	uint8_t			 shared_prot;
 	bool			 owned;
 	bool			 writable;
+	bool			 ok;
 
 	if (src == NULL || src_pm == NULL || dst == NULL || dst_pm == NULL)
 		return (false);
@@ -278,8 +269,13 @@ vm_map_fork_share(struct vm_map *src, struct pmap *src_pm,
 	 *
 	 * Holes inside an entry stay holes: the child gets exactly what the
 	 * parent had faulted in, and inherits the pager for the rest.
+	 *
+	 * The parent's pages lose their write bit in one batch, invalidated
+	 * before fork returns, on every exit.
 	 */
-	for (e = src->vm_head; e != NULL; e = e->vme_next) {
+	pmap_batch_init(&b, src_pm);
+	ok = true;
+	for (e = src->vm_head; ok && e != NULL; e = e->vme_next) {
 		writable = (e->vme_prot & VM_PROT_WRITE) != 0;
 
 		/*
@@ -300,7 +296,8 @@ vm_map_fork_share(struct vm_map *src, struct pmap *src_pm,
 		    e->vme_end - e->vme_start, e->vme_prot, flags,
 		    e->vme_object, e->vme_offset)) {
 			vm_object_deref(e->vme_object);
-			return (false);
+			ok = false;
+			break;
 		}
 		e->vme_flags = flags;
 
@@ -325,15 +322,19 @@ vm_map_fork_share(struct vm_map *src, struct pmap *src_pm,
 			if (!pmap_enter(dst_pm, va, pa, shared_prot)) {
 				if (owned)
 					pmm_free_page(pa);
-				return (false);
+				ok = false;
+				break;
 			}
 			if (writable &&
-			    !pmap_enter(src_pm, va, pa, shared_prot))
-				return (false);
+			    !pmap_batch_enter(&b, va, pa, shared_prot)) {
+				ok = false;
+				break;
+			}
 			vm_n_fork_shared++;
 		}
 	}
-	return (true);
+	pmap_batch_finish(&b);
+	return (ok);
 }
 
 /* ---- payloads of pages, carried between address spaces ------------------ */
@@ -509,9 +510,8 @@ vm_pages_install(struct vm_map *map, struct pmap *pm, const uint64_t *pas,
 		 * Undo the mappings but not the frames: they still belong to
 		 * the caller, who releases them on failure.
 		 */
-		while (i-- > 0)
-			(void)pmap_remove(pm,
-			    landing + (uint64_t)i * VM_PAGE_SIZE);
+		(void)pmap_remove_range(pm, landing,
+		    landing + (uint64_t)i * VM_PAGE_SIZE, 0);
 		(void)vm_map_remove(map, landing, span);
 		return (false);
 	}

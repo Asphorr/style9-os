@@ -14,12 +14,15 @@
 #include "kprintf.h"
 #include "ksym.h"
 #include "panic.h"
+#include "pmap.h"
+#include "trap.h"
 #include "tty.h"
 
 /*
- * Bounds for the backtrace walk: the 1 GiB boot identity map, which holds
- * every kernel stack (the boot stack in .bss, kstacks from kmalloc).  An
- * RBP outside it is corrupt; stop rather than follow it into a fault.
+ * Where a frame pointer is followed: the direct map (the boot and exception
+ * stacks, in the image) and the stack arena (every thread's).  One anywhere
+ * else is corrupt.  Inside them the frame is still read through trap_peek:
+ * a chain can run off its stack into the guard under it.
  */
 #define	BT_MIN_RBP	0x000000000000FFFFULL
 #define	BT_MAX_RBP	0x0000000040000000ULL
@@ -27,6 +30,16 @@
 volatile bool	panic_in_progress;
 
 static void	panic_halt(void) __attribute__((noreturn));
+
+static bool
+bt_in_range(uint64_t rbp)
+{
+
+	if (rbp >= BT_MIN_RBP && rbp < BT_MAX_RBP)
+		return (true);
+	return (rbp >= PMAP_KSTACK_BASE &&
+	    rbp < PMAP_KSTACK_BASE + PMAP_KSTACK_SIZE);
+}
 
 void
 panic(const char *fmt, ...)
@@ -86,33 +99,33 @@ kassert_fail(const char *cond, const char *file, int line, const char *msg)
 void
 backtrace_print(uintptr_t rbp, int max_frames)
 {
-	uint64_t	*frame;
-	uint64_t	 ret_addr;
+	uint64_t	 f[2];		/* the saved rbp, the return address */
+	uint64_t	 fp;
 	int		 i;
 
 	tty_set_attr(TTY_ATTR(TTY_LIGHT_GRAY, TTY_BLACK));
 	kprintf("backtrace (frame pointer chain):\n");
 
-	frame = (uint64_t *)rbp;
+	fp = (uint64_t)rbp;
 	for (i = 0; i < max_frames; i++) {
-		if (frame == NULL)
+		if (fp == 0)
 			break;
-		if ((uint64_t)frame < BT_MIN_RBP ||
-		    (uint64_t)frame >= BT_MAX_RBP) {
-			kprintf("  rbp=0x%016lx (out of range, stopping)\n",
-			    (uint64_t)frame);
+		if (!bt_in_range(fp)) {
+			kprintf("  rbp=0x%016lx (out of range, stopping)\n", fp);
 			break;
 		}
-
-		ret_addr = frame[1];
-		if (ret_addr == 0)
+		if (trap_peek((uintptr_t)fp, f, sizeof(f)) != sizeof(f)) {
+			kprintf("  rbp=0x%016lx (not mapped, stopping)\n", fp);
+			break;
+		}
+		if (f[1] == 0)
 			break;
 
 		kprintf("  #%-2d  rip=", i);
-		ksym_print(ret_addr);
-		kprintf("  rbp=0x%016lx\n", (uint64_t)frame);
+		ksym_print(f[1]);
+		kprintf("  rbp=0x%016lx\n", fp);
 
-		frame = (uint64_t *)frame[0];
+		fp = f[0];
 	}
 }
 

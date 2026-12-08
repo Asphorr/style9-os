@@ -16,6 +16,7 @@
 #include "idt.h"
 #include "intr.h"
 #include "kprintf.h"
+#include "kstack.h"
 #include "lapic.h"
 #include "memmap.h"
 #include "mp.h"
@@ -42,11 +43,11 @@
 #define	AP_RELEASE_WAIT_US	100000
 
 /*
- * The stack an AP arrives on.  sched_cpu_attach later adopts it as the
- * CPU's idle thread, so it lives for good; sized like a thread's kstack
- * (THREAD_DEFAULT_KSTACK).
+ * The stack an AP arrives on: a kernel stack over a guard (kstack.h).
+ * sched_cpu_attach later adopts it as the CPU's idle thread, so it lives
+ * for good.
  */
-#define	AP_STACK_PAGES		4
+#define	AP_STACK_SIZE		THREAD_DEFAULT_KSTACK
 
 void		ap_entry(struct cpu *cp);
 
@@ -106,17 +107,18 @@ mp_install_trampoline(void)
 	size_t			 i;
 
 	len = (size_t)(ap_tramp_end - ap_tramp_start);
-	if (len == 0 || len > AP_PARAM_OFF) {
-		kprintf("mp: trampoline is %u bytes and the room before its "
-		    "parameter block is %u -- not installed\n",
-		    (unsigned int)len, (unsigned int)AP_PARAM_OFF);
+	if (len == 0 || len > AP_TRAMP_MAX) {
+		kprintf("mp: trampoline is %u bytes and its page holds %u -- "
+		    "not installed\n", (unsigned int)len,
+		    (unsigned int)AP_TRAMP_MAX);
 		return (false);
 	}
 
-	if (!mp_page_is_ram(AP_TRAMP_PA)) {
-		kprintf("mp: the memory map does not call 0x%x usable RAM -- "
-		    "no trampoline, no application processors\n",
-		    (unsigned int)AP_TRAMP_PA);
+	if (!mp_page_is_ram(AP_TRAMP_PA) || !mp_page_is_ram(AP_PARAM_PA)) {
+		kprintf("mp: the memory map does not call 0x%x-0x%x usable RAM "
+		    "-- no trampoline, no application processors\n",
+		    (unsigned int)AP_TRAMP_PA,
+		    (unsigned int)(AP_PARAM_PA + PAGE_SIZE - 1));
 		return (false);
 	}
 
@@ -144,11 +146,11 @@ static bool
 mp_start_one(struct cpu *cp)
 {
 	volatile uint64_t	*param;
-	uint64_t		 stack;
+	uint8_t			*stack;
 	uint64_t		 t0;
 
-	stack = pmm_alloc_pages(AP_STACK_PAGES);
-	if (stack == PA_INVALID) {
+	stack = kstack_alloc(AP_STACK_SIZE, "the idle stack of cpu", cp->cp_id);
+	if (stack == NULL) {
 		kprintf("mp: no memory for cpu %u's stack\n",
 		    (unsigned int)cp->cp_id);
 		return (false);
@@ -161,8 +163,7 @@ mp_start_one(struct cpu *cp)
 	 */
 	param = (volatile uint64_t *)pmm_kva_from_pa(AP_PARAM_PA);
 	param[AP_P_CR3 / 8] = pmap_kernel_root_pa();
-	param[AP_P_RSP / 8] = (uint64_t)(uintptr_t)pmm_kva_from_pa(stack) +
-	    AP_STACK_PAGES * PAGE_SIZE;
+	param[AP_P_RSP / 8] = (uint64_t)(uintptr_t)stack + AP_STACK_SIZE;
 	param[AP_P_CPU / 8] = (uint64_t)(uintptr_t)cp;
 
 	cp->cp_kernel_rsp = param[AP_P_RSP / 8];
@@ -301,11 +302,27 @@ mp_start_aps(void)
 	if (!mp_install_trampoline())
 		return (0);
 
+	/*
+	 * The one page of code outside the kernel's text: executable, and so
+	 * read-only, only while processors walk it; data again afterwards.
+	 */
+	if (!pmap_kprotect(AP_TRAMP_PA, PAGE_SIZE, VM_PROT_READ |
+	    VM_PROT_EXEC)) {
+		kprintf("mp: the trampoline page cannot be made executable\n");
+		return (0);
+	}
 	started = 0;
 	for (i = 1; i < present; i++) {
 		if (mp_start_one(&cpus[i]))
 			started++;
 	}
+	/* One still on its way would fault with no IDT: leave it to it. */
+	if (started == present - 1)
+		(void)pmap_kprotect(AP_TRAMP_PA, PAGE_SIZE, VM_PROT_READ |
+		    VM_PROT_WRITE);
+	else
+		kprintf("mp: the trampoline stays executable for the "
+		    "processor(s) that did not arrive\n");
 
 	kprintf("mp: %u of %u application processor(s) running kernel code, "
 	    "%u cpu(s) online\n", started, present - 1, cpu_online_count());
@@ -427,6 +444,7 @@ ap_entry(struct cpu *cp)
 	 * starting CPU spins on.
 	 */
 	cpu_mark_online();
+	pmap_tlb_online();
 
 	/*
 	 * Parked until mp_release_aps, interrupts on only inside the wait, so

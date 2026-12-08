@@ -31,12 +31,13 @@
 #define	AP_TRAMP_PA		0x8000
 
 /*
- * The parameter block, at a fixed offset in the same page so C and asm
- * can both name it.  Written by the starting CPU, read by the started
- * one; there is one block, so starts are serialised.
+ * The parameter block, in the page after the trampoline's so C and asm can
+ * both name it: the trampoline page is executable while APs start and so
+ * never writable (W^X, pmap.h), and this one is written for each AP.  Read
+ * by the started CPU; there is one block, so starts are serialised.
  */
-#define	AP_PARAM_OFF		0xF00
-#define	AP_PARAM_PA		(AP_TRAMP_PA + AP_PARAM_OFF)
+#define	AP_TRAMP_MAX		0x1000	/* the trampoline fits one page */
+#define	AP_PARAM_PA		(AP_TRAMP_PA + AP_TRAMP_MAX)
 
 #define	AP_P_CR3		0x00	/* page tables to start with     */
 #define	AP_P_RSP		0x08	/* stack top, already 16-aligned */

@@ -877,13 +877,8 @@ syscall_vm_allocate(struct task *t, uint64_t size, uint32_t prot,
 	return (0);
 
 unwind:
-	for (j = 0; j < i; j++) {
-		v  = va + (uint64_t)j * 0x1000ull;
-		pa = pmap_extract(t->t_pmap, v);
-		(void)pmap_remove(t->t_pmap, v);
-		if (pa != PA_INVALID)
-			pmm_free_page(pa);
-	}
+	(void)pmap_remove_range(t->t_pmap, va, va + (uint64_t)i * 0x1000ull,
+	    PMAP_RELEASE);
 	(void)vm_map_remove(t->t_map, va, size);
 	return (SYS_E_NOMEM);
 }

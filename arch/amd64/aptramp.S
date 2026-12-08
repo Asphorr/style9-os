@@ -6,6 +6,7 @@
  */
 
 #include "mp.h"
+#include "specialreg.h"
 
 /*
  * An application processor's path from reset to C.
@@ -134,6 +135,16 @@ ap_start64:
 	movw	%ax, %ds
 	movw	%ax, %es
 	movw	%ax, %ss
+
+	/*
+	 * CR0.WP now, not at cpu_state_init: from here on this CPU runs kernel
+	 * code, and with WP clear a stray store would go straight through the
+	 * read-only text.  The trampoline's descriptors are all loaded by now,
+	 * so no accessed bit is left for the CPU to write into its page.
+	 */
+	movq	%cr0, %rax
+	orq	$CR0_WP, %rax
+	movq	%rax, %cr0
 
 	movq	$AP_PARAM_PA, %rax
 	movq	AP_P_RSP(%rax), %rsp

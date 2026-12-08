@@ -18,6 +18,7 @@
 #include "klog.h"
 #include "kmem.h"
 #include "kprintf.h"
+#include "kstack.h"
 #include "lapic.h"
 #include "memmap.h"
 #include "panic.h"
@@ -62,6 +63,8 @@ static int	cmd_disk(int, char **);
 static int	cmd_spawn(int, char **);
 
 static int	streq(const char *, const char *);
+static volatile uint64_t *crash_null(void);
+static int	crash_recurse(volatile uint8_t *prev);
 static int	parse_uint(const char *s, unsigned int *out);
 
 /*
@@ -95,7 +98,8 @@ const struct shell_cmd	shell_cmds[] = {
 	{ "disk",   "disk <ls|info NAME|read NAME LBA|write NAME LBA TEXT|sync NAME>",
 		cmd_disk   },
 	{ "spawn",  "spawn <ls|NAME> -- run a user program",  cmd_spawn  },
-	{ "crash",  "crash <dfree|wild|assert|unmapped|nonc>", cmd_crash  },
+	{ "crash",  "crash <dfree|wild|assert|unmapped|nonc|null|text|stack>",
+								cmd_crash  },
 	{ "panic",  "deliberate panic (tests panic path)",    cmd_panic  },
 };
 const size_t	shell_ncmds = sizeof(shell_cmds) / sizeof(shell_cmds[0]);
@@ -149,6 +153,7 @@ cmd_pmap(int argc, char *argv[])
 	(void)argv;
 
 	pmap_stats();
+	kstack_stats();
 	return (0);
 }
 
@@ -590,7 +595,8 @@ cmd_crash(int argc, char *argv[])
 	volatile uint64_t	*up;
 
 	if (argc < 2) {
-		kprintf("usage: crash <dfree|wild|assert|unmapped|nonc>\n");
+		kprintf("usage: crash "
+		    "<dfree|wild|assert|unmapped|nonc|null|text|stack>\n");
 		return (1);
 	}
 
@@ -620,8 +626,6 @@ cmd_crash(int argc, char *argv[])
 	 * Canonical higher-half address that lives in an empty PML4
 	 * slot (the boot identity map only fills PML4[0]).  Touching
 	 * it produces a #PF with a clear unmapped-page signature.
-	 * Note: writing through NULL would NOT crash here -- the boot
-	 * identity map covers VA 0.
 	 */
 	if (streq(argv[1], "unmapped")) {
 		up = (volatile uint64_t *)0xFFFF800000DEAD00ULL;
@@ -643,8 +647,60 @@ cmd_crash(int argc, char *argv[])
 		return (0);			/* unreachable */
 	}
 
+	/* Page zero is not mapped (pmap.h), so NULL faults like any hole. */
+	if (streq(argv[1], "null")) {
+		up = crash_null();
+		kprintf("crash null: reading through NULL...\n");
+		(void)*up;
+		return (0);			/* unreachable */
+	}
+
+	/* Kernel text is read-only: a #PF with P and W set. */
+	if (streq(argv[1], "text")) {
+		kprintf("crash text: writing into cmd_crash's own code...\n");
+		*(volatile uint8_t *)(uintptr_t)cmd_crash = 0xCC;
+		return (0);			/* unreachable */
+	}
+
+	/*
+	 * Recursion until the stack runs into its guard: the #PF cannot be
+	 * pushed, and the #DF, on its own stack, names the overflowed one.
+	 */
+	if (streq(argv[1], "stack")) {
+		kprintf("crash stack: recursing until the stack runs out...\n");
+		(void)crash_recurse(NULL);
+		return (0);			/* unreachable */
+	}
+
 	kprintf("crash: unknown variant '%s'\n", argv[1]);
 	return (1);
+}
+
+/* Out of line, so the compiler cannot see the NULL it dereferences. */
+static volatile uint64_t *
+crash_null(void)
+{
+	volatile uintptr_t	z;
+
+	z = 0;
+	return ((volatile uint64_t *)z);
+}
+
+/*
+ * Each frame hands its own array to the next and reads it after: no tail
+ * call, no loop, a real frame per level.
+ */
+static volatile int	crash_deeper = 1;	/* never cleared */
+
+static int __attribute__((noinline))
+crash_recurse(volatile uint8_t *prev)
+{
+	volatile uint8_t	pad[256];
+
+	pad[0] = (uint8_t)(prev != NULL ? prev[0] + 1 : 0);
+	if (crash_deeper)
+		(void)crash_recurse(pad);
+	return (pad[1]);
 }
 
 /* ---- helpers ------------------------------------------------------------ */

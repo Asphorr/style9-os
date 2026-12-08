@@ -135,6 +135,7 @@ static const unsigned int	cpufeat_required[] = {
  */
 static const unsigned int	cpufeat_ap_match[] = {
 	CPUFEAT_APIC,
+	CPUFEAT_PGE,
 	CPUFEAT_MCE,
 	CPUFEAT_MCA,
 	CPUFEAT_SMEP,

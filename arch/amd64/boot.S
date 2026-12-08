@@ -19,7 +19,8 @@
  *   1.  Stash eax / ebx in .data so we can clobber GPRs freely, and
  *	 refuse, with a message, a CPU without long mode or NX.
  *   2.  Build a 3-level page-table tree (PML4 -> PDPT -> PD) that
- *	 identity-maps the low 1 GiB via 2 MiB huge pages.
+ *	 identity-maps the low 1 GiB via 2 MiB huge pages, all read-write
+ *	 and executable; pmap_bootstrap narrows it once there is a pmm.
  *   3.  Enable CR4.PAE, set IA32_EFER.LME and NXE, enable CR0.PG and
  *	 CR0.WP (now in compatibility mode).
  *   4.  lgdt the temporary 64-bit GDT, far-jump to entry64 in the
@@ -81,9 +82,15 @@ boot_pdpt:
 boot_pd:
 	.skip	4096
 
-	.align	16
+	/* A guard page under the stack, unmapped by pmap_bootstrap (kstack.h). */
+	.align	4096
+	.globl	boot_stack_guard
+boot_stack_guard:
+	.skip	4096
+	.globl	boot_stack_bottom
 boot_stack_bottom:
 	.skip	0x4000				/* 16 KiB boot stack */
+	.globl	boot_stack_top
 boot_stack_top:
 
 /*
