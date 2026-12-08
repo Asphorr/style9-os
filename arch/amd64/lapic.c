@@ -16,6 +16,7 @@
 #include "kprintf.h"
 #include "lapic.h"
 #include "msr.h"
+#include "panic.h"
 #include "pit.h"
 #include "pmap.h"
 #include "sched.h"
@@ -23,8 +24,17 @@
 #include "vm.h"
 
 /*
- * Register offsets from the APIC's page base.  Every access is a single
- * aligned 32-bit read or write; anything wider is undefined.
+ * Zero keeps the APIC in xAPIC mode, or the timer on its counter, on a CPU
+ * that offers the other: for running one machine both ways.  An APIC the
+ * firmware hands over in x2APIC mode stays in it regardless.
+ */
+#define	LAPIC_USE_X2APIC	1
+#define	LAPIC_USE_TSC_DEADLINE	1
+
+/*
+ * Registers, by offset into the xAPIC page; in x2APIC mode each is the MSR
+ * MSR_X2APIC(offset).  An xAPIC access is a single aligned 32-bit read or
+ * write; anything wider is undefined.
  */
 #define	LAPIC_ID		0x020	/* this CPU's hardware APIC id     */
 #define	LAPIC_VERSION		0x030	/* version + max LVT entry         */
@@ -36,12 +46,21 @@
 #define	LAPIC_LVT_LINT1		0x360
 #define	LAPIC_LVT_ERROR		0x370
 #define	LAPIC_ICR_LO		0x300	/* write sends the message         */
-#define	LAPIC_ICR_HI		0x310	/* destination, in the top byte    */
+#define	LAPIC_ICR_HI		0x310	/* xAPIC: destination, top byte    */
 #define	LAPIC_TIMER_ICR		0x380	/* initial count                   */
 #define	LAPIC_TIMER_CCR		0x390	/* current count                   */
 #define	LAPIC_TIMER_DCR		0x3E0	/* divide configuration            */
 
 #define	LAPIC_SVR_ENABLE	(1u << 8)
+
+/*
+ * An xAPIC id is the top byte of its register and of ICR_HI, and 0xFF as a
+ * destination means everybody.  An x2APIC id is the whole register, and
+ * all ones is everybody.
+ */
+#define	LAPIC_XAPIC_ID_SHIFT	24
+#define	LAPIC_XAPIC_ID_MAX	0xFEu
+#define	LAPIC_X2APIC_ID_ALL	0xFFFFFFFFu
 
 /* LVT fields.  The vector occupies the low eight bits. */
 #define	LVT_DELIVERY_FIXED	(0u << 8)
@@ -49,11 +68,13 @@
 #define	LVT_DELIVERY_EXTINT	(7u << 8)
 #define	LVT_MASKED		(1u << 16)
 #define	LVT_TIMER_PERIODIC	(1u << 17)
+#define	LVT_TIMER_DEADLINE	(2u << 17)
+#define	LVT_TIMER_MODE		(3u << 17)
 
 /*
- * Interrupt-command fields.  DELIVERY_PENDING must be waited on: the ICR
- * is one register, and a second message written while the first is still
- * going out loses one of them.
+ * Interrupt-command fields.  In xAPIC mode DELIVERY_PENDING must be waited
+ * on: a second message written while the first is still going out loses
+ * one of them.  x2APIC has no such bit and nothing to wait for.
  */
 #define	ICR_DELIVERY_PENDING	(1u << 12)
 #define	ICR_MODE_NMI		(4u << 8)
@@ -69,7 +90,7 @@
 #define	LAPIC_ICR_WAIT_US	100
 
 /*
- * Divide the APIC's input clock by 16.  Any divisor would do for a rate
+ * Divide the counter's input clock by 16.  Any divisor would do for a rate
  * measured against the TSC; 16 keeps a full 32-bit count from wrapping in
  * the calibration window at any plausible bus clock (undivided at 1 GHz it
  * would last four seconds; the window is a tenth of one).
@@ -78,8 +99,8 @@
 #define	LAPIC_DIVISOR		16
 
 /*
- * How long to measure for, and how long to then let the timer run while
- * its interrupts are counted, in microseconds of TSC time.
+ * How long to measure the counter for, and how long to then let it run
+ * while its interrupts are counted, in microseconds of TSC time.
  *
  * The ruler is the TSC, not PIT interrupts.  This host delivers PIT
  * interrupts in bursts, so ten of them can arrive in 90 ms and read the
@@ -91,26 +112,69 @@
 #define	LAPIC_PROBE_US		200000	/* 200 ms                          */
 #define	LAPIC_PROBE_HZ		100	/* rate the timer is asked to keep  */
 
-static volatile uint8_t	*lapic_va;		/* (c) NULL until mapped   */
-static uint64_t		 lapic_pa;		/* (c) 0 until mapped      */
+/*
+ * How far out the deadline that proves the deadline timer is set, and how
+ * long it is given.  Delivery may be late, by a hypervisor's whole
+ * scheduling delay; it may not be early.
+ */
+#define	LAPIC_DL_PROBE_US	2000
+#define	LAPIC_DL_WAIT_US	100000
+
+/* A timer silent this long has stopped, whatever its count says. */
+#define	LAPIC_STALE_US		2000000
+
+/*
+ * How the timer is driven; lapic_timer_probe decides.
+ *
+ * COUNT: the APIC's own counter, reloaded by the chip each time it runs
+ * out.  Nothing documents the clock it counts, so its rate is measured.
+ *
+ * DEADLINE: an interrupt when the TSC reaches the value in
+ * IA32_TSC_DEADLINE.  Nothing to measure, the unit being the TSC's, and
+ * one shot: each tick arms the next (lapic_deadline_next).
+ */
+enum lapic_timer_mode {
+	LAPIC_TIMER_NONE,		/* none the probe would vouch for  */
+	LAPIC_TIMER_COUNT,
+	LAPIC_TIMER_DEADLINE
+};
+
+static volatile uint8_t	*lapic_va;		/* (c) xAPIC: the page     */
+static uint64_t		 lapic_pa;		/* (c) 0 unless mapped     */
 static bool		 lapic_ok;		/* (c)                     */
-static uint32_t		 lapic_hz;		/* (c) ticks/s at DIV16    */
+static bool		 lapic_x2;		/* (c) registers are MSRs  */
+
+static enum lapic_timer_mode lapic_timer_mode;	/* (c) after the probe     */
+static uint32_t		 lapic_hz;		/* (c) COUNT: ticks/s, /16 */
 
 /*
  * Set once, by lapic_timer_start, while the timer is still masked, so no
- * ordering against the ISR is needed.  False during lapic_timer_probe:
- * its twenty interrupts must not spend anybody's slice.
+ * ordering against the ISR is needed.  lapic_preempting is false during
+ * lapic_timer_probe: its interrupts must not spend anybody's slice.
+ * lapic_period is one tick in the timer's own unit: counter ticks, or TSC
+ * cycles.
  */
 static bool		 lapic_preempting;	/* (c) after timer_start   */
 static unsigned int	 lapic_tick_hz;		/* (c) rate it now keeps   */
+static uint64_t		 lapic_period;		/* (c)                     */
 static uint64_t		 lapic_start_pit;	/* (c) PIT at the handover */
 
-static bool	lapic_timer_arm(unsigned int hz);
+static bool	lapic_count_probe(void);
+static bool	lapic_deadline_probe(void);
+static void	lapic_deadline_next(struct cpu *cp, uint64_t now);
+static bool	lapic_icr_idle(void);
+static bool	lapic_ipi_send(uint32_t apic_id, uint32_t cmd);
+static bool	lapic_timer_arm(void);
+static void	lapic_timer_isr(struct trapframe *tf);
+
+/* ---- the registers ----------------------------------------------------- */
 
 static inline uint32_t
 lapic_read(unsigned int reg)
 {
 
+	if (lapic_x2)
+		return ((uint32_t)rdmsr(MSR_X2APIC(reg)));
 	return (*(volatile uint32_t *)(lapic_va + reg));
 }
 
@@ -118,7 +182,33 @@ static inline void
 lapic_write(unsigned int reg, uint32_t val)
 {
 
-	*(volatile uint32_t *)(lapic_va + reg) = val;
+	if (lapic_x2)
+		wrmsr(MSR_X2APIC(reg), val);
+	else
+		*(volatile uint32_t *)(lapic_va + reg) = val;
+}
+
+static inline uint32_t
+lapic_read_id(void)
+{
+	uint32_t	id;
+
+	id = lapic_read(LAPIC_ID);
+	return (lapic_x2 ? id : id >> LAPIC_XAPIC_ID_SHIFT);
+}
+
+/*
+ * SDM 3A 11.5.4.1: in xAPIC mode the store that puts the timer's LVT entry
+ * in deadline mode and a WRMSR that then arms it are not ordered against
+ * each other, and MFENCE between them is what orders them.  In x2APIC mode
+ * both are WRMSRs, which are.
+ */
+static inline void
+lapic_lvt_sync(void)
+{
+
+	if (!lapic_x2)
+		__asm __volatile("mfence" : : : "memory");
 }
 
 void
@@ -143,14 +233,16 @@ lapic_id(void)
 
 	if (!lapic_ok)
 		return (0);
-	return (lapic_read(LAPIC_ID) >> 24);
+	return (lapic_read_id());
 }
 
-uint32_t
-lapic_timer_hz(void)
+bool
+lapic_addressable(uint32_t apic_id)
 {
 
-	return (lapic_hz);
+	if (lapic_x2)
+		return (apic_id != LAPIC_X2APIC_ID_ALL);
+	return (apic_id <= LAPIC_XAPIC_ID_MAX);
 }
 
 uint64_t
@@ -160,9 +252,11 @@ lapic_base_pa(void)
 	return (lapic_pa);
 }
 
+/* ---- interrupt commands ------------------------------------------------ */
+
 /*
- * Wait, bounded, for the last interrupt command to leave.  False if it
- * never did; callers report that rather than retry.
+ * xAPIC: wait, bounded, for the last interrupt command to leave.  False if
+ * it never did; callers report that rather than retry.
  */
 static bool
 lapic_icr_idle(void)
@@ -182,22 +276,42 @@ lapic_icr_idle(void)
 }
 
 /*
- * Send one interrupt command to the processor with this APIC id.  The
- * destination goes in the high half first: writing the low half sends.
+ * Send one interrupt command to the processor with this APIC id.
+ *
+ * x2APIC: destination and command are one register, and the write sends.
+ *
+ * xAPIC: they are two, the destination written first, and the pair is one
+ * message only if nothing comes between the writes.  An interrupt there
+ * could send a command of its own, or hand the CPU to another thread that
+ * does, or bring this thread back on another processor -- and the command
+ * would go to a destination it was never written for.  So interrupts are
+ * off across the pair, and across the waits either side of it.
  */
 static bool
 lapic_ipi_send(uint32_t apic_id, uint32_t cmd)
 {
+	bool	sent;
+	bool	s;
 
-	if (!lapic_ok)
+	/* An id the field cannot hold would reach whoever has its low bits. */
+	if (!lapic_ok || !lapic_addressable(apic_id))
 		return (false);
-	if (!lapic_icr_idle())
-		return (false);
 
-	lapic_write(LAPIC_ICR_HI, apic_id << 24);
-	lapic_write(LAPIC_ICR_LO, cmd);
+	if (lapic_x2) {
+		wrmsr(MSR_X2APIC(LAPIC_ICR_LO),
+		    ((uint64_t)apic_id << 32) | cmd);
+		return (true);
+	}
 
-	return (lapic_icr_idle());
+	s = intr_save_disable();
+	sent = lapic_icr_idle();
+	if (sent) {
+		lapic_write(LAPIC_ICR_HI, apic_id << LAPIC_XAPIC_ID_SHIFT);
+		lapic_write(LAPIC_ICR_LO, cmd);
+		sent = lapic_icr_idle();
+	}
+	intr_restore(s);
+	return (sent);
 }
 
 bool
@@ -250,33 +364,14 @@ lapic_ipi_vector(uint32_t apic_id, uint8_t vec)
 	return (lapic_ipi_send(apic_id, ICR_LEVEL_ASSERT | (uint32_t)vec));
 }
 
-static void
-lapic_timer_isr(struct trapframe *tf)
-{
-
-	(void)tf;
-
-	/* Per-CPU, so the report's per-CPU tick rate is honest. */
-	__atomic_add_fetch(&curcpu()->cp_timer_ticks, 1, __ATOMIC_RELAXED);
-
-	/*
-	 * Debit the slice of whatever runs on this CPU, once this timer owns
-	 * the job; the one PIT could only ever charge one CPU.
-	 *
-	 * Not gated on preempt_is_enabled: the gate belongs at the schedule
-	 * point, so a critical section that ends later still owes the
-	 * reschedule earned here.
-	 */
-	if (lapic_preempting && preempt_quantum_tick())
-		preempt_resched_request();
-}
+/* ---- bring-up ---------------------------------------------------------- */
 
 bool
 lapic_init(void)
 {
-	uint64_t	base;
-	uint64_t	pa;
-	uint32_t	ver;
+	const char	*how;
+	uint64_t	 base;
+	uint64_t	 pa;
 
 	if (!cpu_has(CPUFEAT_APIC)) {
 		kprintf("lapic: this CPU reports no local APIC -- "
@@ -284,42 +379,96 @@ lapic_init(void)
 		return (false);
 	}
 
-	base = rdmsr(MSR_APIC_BASE);
-
 	/*
-	 * In x2APIC mode the registers are MSRs and the MMIO window is gone;
-	 * a machine that arrives in it would fault on every read below.
+	 * The mode, for this CPU and every other.  One the firmware already
+	 * put in x2APIC mode stays there: it did so because some processor's
+	 * id needs it.  Otherwise x2APIC is asked for where CPUID offers it,
+	 * and the answer may be no -- a hypervisor can show the host's CPUID
+	 * bit over a virtual APIC that has no such mode -- so the write that
+	 * asks is one that can be refused.
 	 */
+	how  = NULL;
+	base = rdmsr(MSR_APIC_BASE);
 	if ((base & APIC_BASE_EXTD) != 0) {
-		kprintf("lapic: found in x2APIC mode, which this driver does "
-		    "not speak -- staying on the 8259 alone\n");
-		return (false);
+		lapic_x2 = true;
+		how = "as the firmware left it";
+	} else if (LAPIC_USE_X2APIC && cpu_has(CPUFEAT_X2APIC)) {
+		/* From xAPIC enabled, the one state it is entered from. */
+		if ((base & APIC_BASE_EN) == 0) {
+			base |= APIC_BASE_EN;
+			wrmsr(MSR_APIC_BASE, base);
+		}
+		if (!wrmsr_safe(MSR_APIC_BASE, base | APIC_BASE_EXTD)) {
+			kprintf("lapic: CPUID offers x2APIC and the switch to it "
+			    "was refused (#GP) -- staying in xAPIC mode\n");
+		} else if ((rdmsr(MSR_APIC_BASE) & APIC_BASE_EXTD) == 0) {
+			/* Or dropped without a word: the MSRs would not be there. */
+			kprintf("lapic: CPUID offers x2APIC and the switch to it "
+			    "did not take -- staying in xAPIC mode\n");
+		} else {
+			lapic_x2 = true;
+			how = "entered here";
+		}
 	}
 
-	/* Globally enabled out of reset; set anyway, not trusting firmware. */
+	if (lapic_x2) {
+		kprintf("lapic: x2APIC mode, %s -- the registers are MSRs, an "
+		    "id is 32 bits\n", how);
+	} else {
+		pa = base & APIC_BASE_ADDR_MASK;
+
+		/*
+		 * Mapped identity and uncacheable.  The identity VA is free:
+		 * the kernel map covers the low gigabyte and ring 3 the one
+		 * above, while the APIC sits near the top of the 32-bit
+		 * range.  Uncacheable because these are device registers; a
+		 * cached read of the timer's current count would repeat the
+		 * first answer.
+		 */
+		if (!pmap_kenter(pa, pa,
+		    VM_PROT_READ | VM_PROT_WRITE | PMAP_NOCACHE)) {
+			kprintf("lapic: could not map registers at 0x%llx\n",
+			    (unsigned long long)pa);
+			return (false);
+		}
+		lapic_va = (volatile uint8_t *)(uintptr_t)pa;
+		lapic_pa = pa;
+	}
+	lapic_ok = true;
+
+	lapic_init_cpu();
+	return (true);
+}
+
+void
+lapic_init_cpu(void)
+{
+	struct cpu	*cp;
+	uint64_t	 base;
+	uint32_t	 id;
+	uint32_t	 ver;
+
+	if (!lapic_ok)
+		return;
+
+	/*
+	 * The mode first: every register below is reached through it.  The
+	 * boot CPU is already in it.  x2APIC is entered from xAPIC enabled and
+	 * from nowhere else, hence two writes (SDM 3A 11.12.5); and it is left
+	 * only by switching the APIC off, which nothing here does, so a CPU
+	 * found in it when the boot CPU is not cannot follow.
+	 */
+	base = rdmsr(MSR_APIC_BASE);
+	if (!lapic_x2 && (base & APIC_BASE_EXTD) != 0)
+		panic("cpu %u: its APIC is in x2APIC mode and the boot CPU's "
+		    "is not", cpu_id());
+	/* Enabled out of reset; checked anyway, not trusting firmware. */
 	if ((base & APIC_BASE_EN) == 0) {
 		base |= APIC_BASE_EN;
 		wrmsr(MSR_APIC_BASE, base);
 	}
-
-	pa = base & APIC_BASE_ADDR_MASK;
-
-	/*
-	 * Mapped identity and uncacheable.  The identity VA is free: the
-	 * kernel map covers the low gigabyte and ring 3 the one above, while
-	 * the APIC sits near the top of the 32-bit range.  Uncacheable because
-	 * these are device registers; a cached read of the timer's current
-	 * count would repeat the first answer.
-	 */
-	if (!pmap_kenter(pa, pa,
-	    VM_PROT_READ | VM_PROT_WRITE | PMAP_NOCACHE)) {
-		kprintf("lapic: could not map registers at 0x%llx\n",
-		    (unsigned long long)pa);
-		return (false);
-	}
-	lapic_va = (volatile uint8_t *)(uintptr_t)pa;
-	lapic_pa = pa;
-	lapic_ok = true;
+	if (lapic_x2 && (base & APIC_BASE_EXTD) == 0)
+		wrmsr(MSR_APIC_BASE, base | APIC_BASE_EXTD);
 
 	ver = lapic_read(LAPIC_VERSION);
 
@@ -348,7 +497,7 @@ lapic_init(void)
 		lapic_write(LAPIC_LVT_LINT0, LVT_MASKED);
 	lapic_write(LAPIC_LVT_LINT1, LVT_DELIVERY_NMI);
 
-	/* Nothing to run yet: the timer stays masked until it is measured. */
+	/* Nothing to run yet: the timer stays masked until it is proven. */
 	lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
 	lapic_write(LAPIC_LVT_ERROR, LVT_MASKED);
 
@@ -365,42 +514,196 @@ lapic_init(void)
 	 * in cpu_bsp_init on the boot CPU, the MADT via cpu_register on an
 	 * AP).  A disagreement means the APICs were renumbered; say so.
 	 */
-	if (curcpu()->cp_lapic_id != (lapic_read(LAPIC_ID) >> 24))
-		kprintf("lapic: *** cpuid called this processor %u, the APIC's "
-		    "own register says %u ***\n",
-		    (unsigned int)curcpu()->cp_lapic_id,
-		    (unsigned int)(lapic_read(LAPIC_ID) >> 24));
-	curcpu()->cp_lapic_id = lapic_read(LAPIC_ID) >> 24;
+	cp = curcpu();
+	id = lapic_read_id();
+	if (cp->cp_lapic_id != id)
+		kprintf("lapic: *** this processor was expected to be %u, the "
+		    "APIC's own register says %u ***\n",
+		    (unsigned int)cp->cp_lapic_id, (unsigned int)id);
+	cp->cp_lapic_id = id;
 
-	kprintf("lapic: id=%u version=0x%02x, %u LVT entries, "
-	    "regs at 0x%llx (uncached), legacy pins wired\n",
-	    (unsigned int)lapic_id(), (unsigned int)(ver & 0xFF),
-	    (unsigned int)(((ver >> 16) & 0xFF) + 1),
-	    (unsigned long long)pa);
+	if (lapic_x2)
+		kprintf("lapic: id=%u version=0x%02x, %u LVT entries, x2APIC, "
+		    "legacy pins wired\n", (unsigned int)id,
+		    (unsigned int)(ver & 0xFF),
+		    (unsigned int)(((ver >> 16) & 0xFF) + 1));
+	else
+		kprintf("lapic: id=%u version=0x%02x, %u LVT entries, "
+		    "regs at 0x%llx (uncached), legacy pins wired\n",
+		    (unsigned int)id, (unsigned int)(ver & 0xFF),
+		    (unsigned int)(((ver >> 16) & 0xFF) + 1),
+		    (unsigned long long)lapic_pa);
+}
 
+/* ---- the timer --------------------------------------------------------- */
+
+/*
+ * A deadline is spent when it fires; arm the next.  It is one period after
+ * the last was due, not after it was taken, so an interrupt taken late
+ * moves no tick after it and the rate holds over any span.
+ *
+ * Unless a whole period or more is already gone -- the host stalled the
+ * guest, or interrupts were off that long.  Those ticks are skipped and
+ * counted, not delivered in a burst that would spend a slice in no time.
+ * What is armed may still be in the past by the time the write lands; such
+ * a deadline fires at once, so none is lost.
+ *
+ * The timer's is the highest vector in use, so once pending it waits only
+ * for RFLAGS.IF: how late it was taken is how long this CPU had interrupts
+ * off, plus, in a guest, however long the host kept the CPU.  The longest
+ * is kept.
+ */
+static void
+lapic_deadline_next(struct cpu *cp, uint64_t now)
+{
+	uint64_t	next;
+	uint64_t	gone;
+
+	if (now > cp->cp_timer_deadline &&
+	    now - cp->cp_timer_deadline > cp->cp_timer_late)
+		cp->cp_timer_late = now - cp->cp_timer_deadline;
+
+	next = cp->cp_timer_deadline + lapic_period;
+	if (next <= now) {
+		gone = (now - next) / lapic_period + 1;
+		cp->cp_timer_missed += gone;
+		next += gone * lapic_period;
+	}
+	cp->cp_timer_deadline = next;
+	wrmsr(MSR_TSC_DEADLINE, next);
+}
+
+static void
+lapic_timer_isr(struct trapframe *tf)
+{
+	struct cpu	*cp;
+	uint64_t	 now;
+
+	(void)tf;
+
+	/* Per-CPU, so the report's per-CPU tick rate is honest. */
+	cp  = curcpu();
+	now = tsc_read();
+	__atomic_store_n(&cp->cp_timer_last, now, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&cp->cp_timer_ticks, 1, __ATOMIC_RELAXED);
+
+	/* Zero while the probe sets its own deadline, or none are used. */
+	if (cp->cp_timer_deadline != 0)
+		lapic_deadline_next(cp, now);
+
+	/*
+	 * Debit the slice of whatever runs on this CPU, once this timer owns
+	 * the job; the one PIT could only ever charge one CPU.
+	 *
+	 * Not gated on preempt_is_enabled: the gate belongs at the schedule
+	 * point, so a critical section that ends later still owes the
+	 * reschedule earned here.
+	 */
+	if (lapic_preempting && preempt_quantum_tick())
+		preempt_resched_request();
+}
+
+/*
+ * Is there a deadline timer, and does it deliver?  CPUID is asked first
+ * and not believed (lapic.h): the LVT entry must hold the mode, and one
+ * deadline must arrive, not before it was due.  The arrival proves the
+ * mode, the MSR, the vector, the gate, the dispatcher and the EOI at once.
+ *
+ * "No" has two spellings.  An xAPIC without the mode drops the bit from the
+ * store.  An x2APIC without it refuses the write, a mode it does not have
+ * being a reserved bit there, and the deadline MSR may be missing in either;
+ * so those writes are ones that can be refused.
+ */
+static bool
+lapic_deadline_probe(void)
+{
+	struct cpu	*cp;
+	uint64_t	 due;
+	uint64_t	 seen;
+	uint64_t	 t0;
+	uint32_t	 lvt;
+	bool		 held;
+	bool		 fired;
+
+	if (!LAPIC_USE_TSC_DEADLINE || !cpu_has(CPUFEAT_TSCDL))
+		return (false);
+
+	/* Preemption off so `cp' stays this CPU; interrupts on to take it. */
+	preempt_disable();
+	cp = curcpu();
+	__atomic_store_n(&cp->cp_timer_ticks, 0, __ATOMIC_RELAXED);
+
+	lvt = INTR_VEC_TIMER | LVT_DELIVERY_FIXED | LVT_TIMER_DEADLINE;
+	if (lapic_x2) {
+		held = wrmsr_safe(MSR_X2APIC(LAPIC_LVT_TIMER), lvt);
+	} else {
+		lapic_write(LAPIC_LVT_TIMER, lvt);
+		lapic_lvt_sync();
+		held = true;
+	}
+	held = held && (lapic_read(LAPIC_LVT_TIMER) & LVT_TIMER_MODE) ==
+	    LVT_TIMER_DEADLINE;
+
+	t0    = tsc_read();
+	due   = t0 + tsc_from_us(LAPIC_DL_PROBE_US);
+	seen  = 0;
+	fired = false;
+	held  = held && wrmsr_safe(MSR_TSC_DEADLINE, due);
+	if (held) {
+		while (__atomic_load_n(&cp->cp_timer_ticks,
+		    __ATOMIC_RELAXED) == 0 &&
+		    tsc_to_us(tsc_read() - t0) < LAPIC_DL_WAIT_US)
+			cpu_spinwait();
+		wrmsr(MSR_TSC_DEADLINE, 0);	/* one that never fired */
+		fired = __atomic_load_n(&cp->cp_timer_ticks,
+		    __ATOMIC_RELAXED) != 0;
+		seen  = __atomic_load_n(&cp->cp_timer_last, __ATOMIC_RELAXED);
+	}
+	lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
+	preempt_enable();
+
+	if (!held) {
+		kprintf("lapic: CPUID offers a TSC-deadline timer and the APIC "
+		    "will not be put in that mode -- using the counter\n");
+		return (false);
+	}
+	if (!fired) {
+		kprintf("lapic: CPUID offers a TSC-deadline timer and a "
+		    "deadline %u us out had not arrived after %u ms -- using "
+		    "the counter\n", (unsigned int)LAPIC_DL_PROBE_US,
+		    (unsigned int)(LAPIC_DL_WAIT_US / 1000));
+		return (false);
+	}
+	if (seen < due) {
+		kprintf("lapic: a TSC deadline fired %llu cycle(s) before it "
+		    "was due -- using the counter\n",
+		    (unsigned long long)(due - seen));
+		return (false);
+	}
+
+	kprintf("lapic: timer runs on TSC deadlines -- one set %u us out "
+	    "arrived %llu us after it was due\n",
+	    (unsigned int)LAPIC_DL_PROBE_US,
+	    (unsigned long long)tsc_to_us(seen - due));
 	return (true);
 }
 
-void
-lapic_timer_probe(void)
+/*
+ * The counter: measure its rate, then run it briefly and count what is
+ * delivered.  False if the rate could not be measured or nothing came.
+ */
+static bool
+lapic_count_probe(void)
 {
-	uint64_t	c0;
-	uint64_t	cal_us;
-	uint64_t	probe_us;
-	uint64_t	pit0;
-	uint64_t	fired;
-	uint32_t	remaining;
-	uint32_t	elapsed;
-	uint32_t	want;
-
-	if (!lapic_ok)
-		return;
-
-	if (tsc_hz() == 0) {
-		kprintf("lapic: timer unmeasured -- the TSC is not "
-		    "calibrated\n");
-		return;
-	}
+	struct cpu	*cp;
+	uint64_t	 c0;
+	uint64_t	 cal_us;
+	uint64_t	 probe_us;
+	uint64_t	 pit0;
+	uint64_t	 fired;
+	uint32_t	 remaining;
+	uint32_t	 elapsed;
+	uint32_t	 want;
 
 	/*
 	 * Preemption off across both halves.  Not needed for the ratio --
@@ -409,6 +712,7 @@ lapic_timer_probe(void)
 	 * Interrupts stay on: the second half counts them arriving.
 	 */
 	preempt_disable();
+	cp = curcpu();
 
 	/*
 	 * Calibration: count down from the top with the timer masked and
@@ -431,7 +735,7 @@ lapic_timer_probe(void)
 	if (cal_us == 0) {
 		preempt_enable();
 		kprintf("lapic: timer unmeasured -- no time passed\n");
-		return;
+		return (false);
 	}
 	lapic_hz = (uint32_t)(((uint64_t)elapsed * 1000000) / cal_us);
 
@@ -439,13 +743,17 @@ lapic_timer_probe(void)
 	 * Delivery: run periodic at LAPIC_PROBE_HZ and count what arrives.
 	 * A single count needs the mapping, enable, LVT, vector, IDT gate and
 	 * dispatcher all to be right.
+	 *
+	 * The LVT entry, then the count.  A write that changes the timer's
+	 * mode disarms it and clears the count (SDM 3A 11.5.4), so a count
+	 * written first is thrown away by the write that makes it periodic.
+	 * QEMU keeps it; Bochs, like the hardware, delivers nothing.
 	 */
-	__atomic_store_n(&curcpu()->cp_timer_ticks, 0, __ATOMIC_RELAXED);
-	intr_install_local(INTR_VEC_TIMER, "apic-timer", lapic_timer_isr);
+	__atomic_store_n(&cp->cp_timer_ticks, 0, __ATOMIC_RELAXED);
 
-	lapic_write(LAPIC_TIMER_ICR, lapic_hz / LAPIC_PROBE_HZ);
 	lapic_write(LAPIC_LVT_TIMER,
 	    INTR_VEC_TIMER | LVT_DELIVERY_FIXED | LVT_TIMER_PERIODIC);
+	lapic_write(LAPIC_TIMER_ICR, lapic_hz / LAPIC_PROBE_HZ);
 
 	c0 = tsc_read();
 	pit0 = pit_ticks();
@@ -457,10 +765,10 @@ lapic_timer_probe(void)
 	lapic_write(LAPIC_LVT_TIMER, LVT_MASKED);
 	lapic_write(LAPIC_TIMER_ICR, 0);
 
+	fired = __atomic_load_n(&cp->cp_timer_ticks, __ATOMIC_RELAXED);
 	preempt_enable();
 
-	fired = __atomic_load_n(&curcpu()->cp_timer_ticks, __ATOMIC_RELAXED);
-	want  = (uint32_t)((probe_us * LAPIC_PROBE_HZ) / 1000000);
+	want = (uint32_t)((probe_us * LAPIC_PROBE_HZ) / 1000000);
 
 	kprintf("lapic: timer counts at %u kHz (input / %u), "
 	    "measured against the TSC over %llu us\n",
@@ -469,55 +777,87 @@ lapic_timer_probe(void)
 
 	/*
 	 * A tally, not an assertion: a count over an uncontrolled window is a
-	 * gauge.  Only zero, which no load explains, is called out.
+	 * gauge.  Only zero, which no load explains, is called out -- and is
+	 * not vouched for: the slice stays with the PIT, which does tick,
+	 * rather than go to a timer that was not seen to.
 	 */
 	kprintf("lapic: timer delivered %llu interrupt(s) at %u Hz, "
 	    "want about %u (the PIT delivered %llu)%s\n",
 	    (unsigned long long)fired, (unsigned int)LAPIC_PROBE_HZ, want,
 	    (unsigned long long)pit0,
 	    fired == 0 ? "  *** NOTHING ARRIVED ***" : "");
+	return (fired != 0);
 }
 
-/*
- * Arm this CPU's timer periodic at `hz' and start its clock for the
- * report.  Divisor, LVT, then count: writing the count starts the timer,
- * so everything it is delivered as must be set first.
- */
-static bool
-lapic_timer_arm(unsigned int hz)
+void
+lapic_timer_probe(void)
 {
-	struct cpu	*cp;
-	uint32_t	 icr;
 
-	if (!lapic_ok || lapic_hz == 0 || hz == 0)
-		return (false);
+	if (!lapic_ok)
+		return;
 
-	icr = lapic_hz / hz;
-	if (icr == 0) {
-		kprintf("lapic: %u Hz is faster than this timer can count "
-		    "(%u ticks/s)\n", hz, (unsigned int)lapic_hz);
-		return (false);
+	if (tsc_hz() == 0) {
+		kprintf("lapic: timer unmeasured -- the TSC is not "
+		    "calibrated\n");
+		return;
 	}
-
-	cp = curcpu();
-	__atomic_store_n(&cp->cp_timer_ticks, 0, __ATOMIC_RELAXED);
-	cp->cp_timer_start = tsc_read();
 
 	intr_install_local(INTR_VEC_TIMER, "apic-timer", lapic_timer_isr);
 
-	lapic_write(LAPIC_TIMER_DCR, LAPIC_DCR_DIV16);
-	lapic_write(LAPIC_LVT_TIMER,
-	    INTR_VEC_TIMER | LVT_DELIVERY_FIXED | LVT_TIMER_PERIODIC);
-	lapic_write(LAPIC_TIMER_ICR, icr);
+	/* The deadline timer first: it needs no measuring, only proving. */
+	if (lapic_deadline_probe())
+		lapic_timer_mode = LAPIC_TIMER_DEADLINE;
+	else if (lapic_count_probe())
+		lapic_timer_mode = LAPIC_TIMER_COUNT;
+}
+
+/*
+ * Start this CPU's timer ticking every lapic_period, and its clock for the
+ * report.  The LVT entry before the write that starts the timer, in either
+ * mode: the mode change would disarm one already started.  Interrupts off:
+ * the block read is this CPU's, and no tick lands between a deadline being
+ * noted and being armed.
+ */
+static bool
+lapic_timer_arm(void)
+{
+	struct cpu	*cp;
+	bool		 s;
+
+	if (!lapic_ok || lapic_period == 0)
+		return (false);
+
+	s  = intr_save_disable();
+	cp = curcpu();
+	__atomic_store_n(&cp->cp_timer_ticks, 0, __ATOMIC_RELAXED);
+	cp->cp_timer_missed = 0;
+	cp->cp_timer_late   = 0;
+	cp->cp_timer_start  = tsc_read();
+	__atomic_store_n(&cp->cp_timer_last, cp->cp_timer_start,
+	    __ATOMIC_RELAXED);
+
+	if (lapic_timer_mode == LAPIC_TIMER_DEADLINE) {
+		lapic_write(LAPIC_LVT_TIMER,
+		    INTR_VEC_TIMER | LVT_DELIVERY_FIXED | LVT_TIMER_DEADLINE);
+		lapic_lvt_sync();
+		cp->cp_timer_deadline = cp->cp_timer_start + lapic_period;
+		wrmsr(MSR_TSC_DEADLINE, cp->cp_timer_deadline);
+	} else {
+		lapic_write(LAPIC_TIMER_DCR, LAPIC_DCR_DIV16);
+		lapic_write(LAPIC_LVT_TIMER,
+		    INTR_VEC_TIMER | LVT_DELIVERY_FIXED | LVT_TIMER_PERIODIC);
+		lapic_write(LAPIC_TIMER_ICR, (uint32_t)lapic_period);
+	}
+	intr_restore(s);
 
 	return (true);
 }
 
 /*
- * The same timer on an AP, after the hand-over, at the counting rate
- * measured on the boot CPU.  That assumes every APIC timer counts off the
- * same bus clock; lapic_timer_report checks it, printing each CPU's
- * delivered rate.
+ * The same timer on an AP, after the hand-over, driven as the boot CPU's
+ * is and at its period.  That assumes every CPU's counter runs off one
+ * clock and every TSC at one rate; lapic_timer_report checks it, printing
+ * each CPU's delivered rate.
  */
 bool
 lapic_timer_start_ap(void)
@@ -525,15 +865,16 @@ lapic_timer_start_ap(void)
 
 	if (!lapic_preempting)
 		return (false);
-	return (lapic_timer_arm(lapic_tick_hz));
+	return (lapic_timer_arm());
 }
 
 bool
 lapic_timer_start(void)
 {
+	uint64_t	period;
 	unsigned int	hz;
 
-	if (!lapic_ok || lapic_hz == 0)
+	if (!lapic_ok || lapic_timer_mode == LAPIC_TIMER_NONE)
 		return (false);
 
 	/*
@@ -546,10 +887,11 @@ lapic_timer_start(void)
 		return (false);
 
 	/* Checked first: the hand-over below is one-way. */
-	if (lapic_hz / hz == 0) {
+	period = lapic_timer_mode == LAPIC_TIMER_DEADLINE ?
+	    tsc_hz() / hz : lapic_hz / hz;
+	if (period == 0) {
 		kprintf("lapic: %u Hz is faster than this timer can count "
-		    "(%u ticks/s) -- preemption stays with the PIT\n",
-		    hz, (unsigned int)lapic_hz);
+		    "-- preemption stays with the PIT\n", hz);
 		return (false);
 	}
 
@@ -564,19 +906,22 @@ lapic_timer_start(void)
 	pit_release_preempt();
 
 	lapic_tick_hz = hz;
+	lapic_period = period;
 	lapic_preempting = true;
 	lapic_start_pit = pit_ticks();
 
-	if (!lapic_timer_arm(hz)) {
+	if (!lapic_timer_arm()) {
 		lapic_preempting = false;
 		kprintf("lapic: could not arm the timer -- preemption stays "
 		    "with the PIT\n");
 		return (false);
 	}
 
-	kprintf("lapic: timer periodic at %u Hz (count %u per tick), "
-	    "this CPU debits its own slice now -- %u tick(s), %u ms\n",
-	    hz, (unsigned int)(lapic_hz / hz),
+	kprintf("lapic: timer %s at %u Hz (%llu %s per tick), this CPU "
+	    "debits its own slice now -- %u tick(s), %u ms\n",
+	    lapic_timer_mode == LAPIC_TIMER_DEADLINE ? "on TSC deadlines" :
+	    "periodic", hz, (unsigned long long)period,
+	    lapic_timer_mode == LAPIC_TIMER_DEADLINE ? "cycles" : "counts",
 	    (unsigned int)PREEMPT_QUANTUM_TICKS,
 	    (unsigned int)(PREEMPT_QUANTUM_TICKS * 1000 / hz));
 
@@ -593,8 +938,10 @@ lapic_timer_preempting(void)
 void
 lapic_timer_report(void)
 {
+	const char	*shout;
 	struct cpu	*cp;
 	uint64_t	 now;
+	uint64_t	 last;
 	uint64_t	 ticks;
 	uint64_t	 pit;
 	uint64_t	 us;
@@ -610,8 +957,11 @@ lapic_timer_report(void)
 
 	/*
 	 * One line per CPU: the slice is a per-CPU fact, and a timer that
-	 * never started, runs at the wrong rate or stopped being delivered
-	 * shows up here and nowhere else.
+	 * never started, runs at the wrong rate or has stopped shows up here
+	 * and nowhere else.  A one-shot timer stops for good if one of its
+	 * interrupts is lost, the next being armed from the last; a count
+	 * that merely looks low would not say so.  Another CPU's TSC is read
+	 * against this one's, taken to agree as everywhere in this kernel.
 	 */
 	for (i = 0; i < cpu_present_count(); i++) {
 		cp = &cpus[i];
@@ -619,19 +969,40 @@ lapic_timer_report(void)
 			continue;
 		ticks = __atomic_load_n(&cp->cp_timer_ticks,
 		    __ATOMIC_RELAXED);
+		last = __atomic_load_n(&cp->cp_timer_last, __ATOMIC_RELAXED);
 		us = tsc_to_us(now - cp->cp_timer_start);
 		if (us == 0)
 			continue;
 		rate     = ticks * 1000000 / us;
 		slice_us = ticks == 0 ? 0 :
 		    (uint64_t)PREEMPT_QUANTUM_TICKS * us / ticks;
-		kprintf("lapic: cpu %u ticked %llu in %llu ms -- %llu Hz "
-		    "of %u asked, slice %llu us%s\n", i,
-		    (unsigned long long)ticks,
-		    (unsigned long long)(us / 1000),
+		shout = "";
+		if (ticks == 0)
+			shout = "  *** THE SLICE IS UNCHARGED ***";
+		else if (last < now && tsc_to_us(now - last) > LAPIC_STALE_US)
+			shout = "  *** IT HAS STOPPED TICKING ***";
+		if (lapic_timer_mode != LAPIC_TIMER_DEADLINE) {
+			kprintf("lapic: cpu %u ticked %llu in %llu ms -- %llu "
+			    "Hz of %u asked, slice %llu us%s\n", i,
+			    (unsigned long long)ticks,
+			    (unsigned long long)(us / 1000),
+			    (unsigned long long)rate, lapic_tick_hz,
+			    (unsigned long long)slice_us, shout);
+			continue;
+		}
+		/*
+		 * A deadline knows when it was due, so the ticks that never
+		 * came are counted, not guessed from the rate: taken and
+		 * skipped together are the periods that went by.
+		 */
+		kprintf("lapic: cpu %u ticked %llu in %llu ms -- %llu Hz of %u "
+		    "asked, slice %llu us; %llu skipped, a period or more "
+		    "late, the latest taken %llu us after it was due%s\n", i,
+		    (unsigned long long)ticks, (unsigned long long)(us / 1000),
 		    (unsigned long long)rate, lapic_tick_hz,
 		    (unsigned long long)slice_us,
-		    ticks == 0 ? "  *** THE SLICE IS UNCHARGED ***" : "");
+		    (unsigned long long)cp->cp_timer_missed,
+		    (unsigned long long)tsc_to_us(cp->cp_timer_late), shout);
 	}
 
 	/*

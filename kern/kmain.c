@@ -162,8 +162,8 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	tty_puts("  [ok] clock\n");
 
 	/*
-	 * Needs the PIT ticking to measure against and interrupts on to catch
-	 * its own, so it cannot happen beside lapic_init.
+	 * Needs the TSC to measure against and interrupts on to catch its own,
+	 * so it cannot happen beside lapic_init.
 	 */
 	lapic_timer_probe();
 

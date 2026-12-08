@@ -423,11 +423,8 @@ ap_entry(struct cpu *cp)
 	/* Everything the kernel will use here, before it is used. */
 	cpu_identify_ap();
 
-	/*
-	 * The registers are already mapped (shared mapping), but the enable
-	 * bit, TPR and LVT entries are per-CPU state.
-	 */
-	(void)lapic_init();
+	/* The mode, the enable bit, TPR and the LVT entries are per-CPU. */
+	lapic_init_cpu();
 
 	/*
 	 * Announce before cpu_mark_online, so this line is out before the

@@ -160,7 +160,13 @@ intr_msi_message(unsigned int vec, uint64_t *addr, uint32_t *data)
 
 	KASSERT(vec >= INTR_DYN_FIRST && vec <= INTR_DYN_LAST,
 	    "intr_msi_message: not a pool vector");
-	/* Intel SDM 3A 11.11: 0xFEE, destination id in 19:12, physical mode. */
+	/*
+	 * Intel SDM 3A 11.11: 0xFEE, destination id in 19:12, physical mode.
+	 * Eight bits in either APIC mode; a longer id needs interrupt
+	 * remapping to be named, which is not here.
+	 */
+	KASSERT(cpus[0].cp_lapic_id < 0xFF,
+	    "intr_msi_message: the boot CPU's APIC id does not fit an MSI");
 	*addr = 0xFEE00000ULL | ((uint64_t)(cpus[0].cp_lapic_id & 0xFF) << 12);
 	*data = vec;			/* fixed delivery, edge */
 }

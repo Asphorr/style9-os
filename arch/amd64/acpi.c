@@ -117,11 +117,21 @@ struct acpi_madt_x2apic {
 } __attribute__((packed));
 
 /*
- * A processor entry is usable if ENABLED or ONLINE_CAPABLE ("not running,
- * but could be started"); neither bit means an empty socket.
+ * A processor entry is a processor only if ENABLED.  ONLINE_CAPABLE without
+ * it (ACPI 6.3) is a socket one may be plugged into while the system runs:
+ * nothing is there at boot to answer an INIT.  Neither bit is a socket
+ * that stays empty.
  */
 #define	ACPI_LAPIC_ENABLED	(1u << 0)
 #define	ACPI_LAPIC_ONLINE_CAP	(1u << 1)
+
+/* The processor entries the walk did not turn into CPUs, by reason. */
+struct acpi_madt_tally {
+	unsigned int	mt_empty;	/* a socket with nothing in it    */
+	unsigned int	mt_hotplug;	/* one that may be filled later   */
+	unsigned int	mt_unreachable;	/* an id the APIC cannot address  */
+	unsigned int	mt_dropped;	/* no room: beyond MAXCPU         */
+};
 
 /* PCI Firmware Specification 3.2, 4.1.2: MCFG, then 16-byte allocations. */
 struct acpi_mcfg {
@@ -150,6 +160,9 @@ static const struct acpi_rsdp	*acpi_scan_window(uint64_t base, uint64_t end);
 static const struct acpi_sdt	*acpi_table_at(uint64_t pa, const char *sig);
 static const struct acpi_sdt	*acpi_find_table(const struct acpi_rsdp *rp,
 				    const char *sig);
+static void			 acpi_madt_cpu(struct acpi_madt_tally *mt,
+				    uint32_t apic_id, uint32_t acpi_id,
+				    uint32_t flags);
 static void			 acpi_madt_walk(const struct acpi_madt *ma);
 
 /*
@@ -378,6 +391,39 @@ acpi_find_table(const struct acpi_rsdp *rp, const char *sig)
 	return (NULL);
 }
 
+/*
+ * One processor the MADT describes.  The table has two kinds of entry for
+ * one: the original, with a byte for the APIC id, and the x2APIC one, with
+ * 32 bits, which firmware uses for the ids a byte cannot hold.  What can be
+ * done with a processor depends on its id and not on the kind of entry.
+ */
+static void
+acpi_madt_cpu(struct acpi_madt_tally *mt, uint32_t apic_id, uint32_t acpi_id,
+    uint32_t flags)
+{
+	int	id;
+
+	if ((flags & ACPI_LAPIC_ENABLED) == 0) {
+		if ((flags & ACPI_LAPIC_ONLINE_CAP) != 0)
+			mt->mt_hotplug++;
+		else
+			mt->mt_empty++;
+		return;
+	}
+	/* It could be neither started nor interrupted: not a CPU here. */
+	if (!lapic_addressable(apic_id)) {
+		mt->mt_unreachable++;
+		return;
+	}
+	id = cpu_register(apic_id, acpi_id);
+	if (id < 0 && cpu_present_count() >= MAXCPU) {
+		mt->mt_dropped++;
+		return;
+	}
+	kprintf("acpi:   lapic id %u (acpi id %u)%s\n", (unsigned int)apic_id,
+	    (unsigned int)acpi_id, id < 0 ? " -- this processor" : "");
+}
+
 static void
 acpi_madt_walk(const struct acpi_madt *ma)
 {
@@ -386,19 +432,17 @@ acpi_madt_walk(const struct acpi_madt *ma)
 	const struct acpi_madt_ioapic	*mi;
 	const struct acpi_madt_lapic_ovr *mo;
 	const struct acpi_madt_x2apic	*mx;
+	struct acpi_madt_tally		 mt;
 	const uint8_t			*p;
 	const uint8_t			*end;
-	unsigned int			 x2apic_seen;
-	unsigned int			 dropped;
-	unsigned int			 unusable;
-	int				 id;
 
 	p   = (const uint8_t *)ma + sizeof(*ma);
 	end = (const uint8_t *)ma + ma->ma_hdr.sh_length;
 
-	x2apic_seen = 0;
-	dropped     = 0;
-	unusable    = 0;
+	mt.mt_empty       = 0;
+	mt.mt_hotplug     = 0;
+	mt.mt_unreachable = 0;
+	mt.mt_dropped     = 0;
 
 	while (p + sizeof(*me) <= end) {
 		me = (const struct acpi_madt_entry *)(const void *)p;
@@ -420,37 +464,16 @@ acpi_madt_walk(const struct acpi_madt *ma)
 			if (me->me_len < sizeof(*ml))
 				break;
 			ml = (const struct acpi_madt_lapic *)(const void *)p;
-			if ((ml->ml_flags & (ACPI_LAPIC_ENABLED |
-			    ACPI_LAPIC_ONLINE_CAP)) == 0) {
-				unusable++;
-				break;
-			}
-			id = cpu_register(ml->ml_apic_id, ml->ml_acpi_id);
-			if (id < 0 && cpu_present_count() >= MAXCPU) {
-				dropped++;
-				break;
-			}
-			kprintf("acpi:   lapic id %u (acpi id %u)%s%s\n",
-			    (unsigned int)ml->ml_apic_id,
-			    (unsigned int)ml->ml_acpi_id,
-			    (ml->ml_flags & ACPI_LAPIC_ENABLED) != 0 ?
-			    "" : " online-capable",
-			    id < 0 ? " -- this processor" : "");
+			acpi_madt_cpu(&mt, ml->ml_apic_id, ml->ml_acpi_id,
+			    ml->ml_flags);
 			break;
 
 		case ACPI_MADT_X2APIC:
 			if (me->me_len < sizeof(*mx))
 				break;
 			mx = (const struct acpi_madt_x2apic *)(const void *)p;
-			if ((mx->mx_flags & (ACPI_LAPIC_ENABLED |
-			    ACPI_LAPIC_ONLINE_CAP)) == 0)
-				break;
-			/*
-			 * Counted and reported, not registered: the driver
-			 * speaks xAPIC MMIO, whose ICR cannot address an id
-			 * above 254.
-			 */
-			x2apic_seen++;
+			acpi_madt_cpu(&mt, mx->mx_apic_id, mx->mx_acpi_id,
+			    mx->mx_flags);
 			break;
 
 		case ACPI_MADT_IOAPIC:
@@ -485,16 +508,17 @@ acpi_madt_walk(const struct acpi_madt *ma)
 		p += me->me_len;
 	}
 
-	if (x2apic_seen != 0)
-		kprintf("acpi: %u processor(s) described only as x2APIC -- "
-		    "this driver speaks xAPIC, so they stay down\n",
-		    x2apic_seen);
-	if (unusable != 0)
-		kprintf("acpi: %u processor entr(ies) neither enabled nor "
-		    "online-capable -- empty sockets\n", unusable);
-	if (dropped != 0)
+	if (mt.mt_unreachable != 0)
+		kprintf("acpi: %u processor(s) with an APIC id above 254, which "
+		    "an APIC in xAPIC mode cannot address -- they stay down\n",
+		    mt.mt_unreachable);
+	if (mt.mt_empty != 0 || mt.mt_hotplug != 0)
+		kprintf("acpi: %u processor entr(ies) not enabled -- %u empty "
+		    "socket(s), %u that could be filled while running\n",
+		    mt.mt_empty + mt.mt_hotplug, mt.mt_empty, mt.mt_hotplug);
+	if (mt.mt_dropped != 0)
 		kprintf("acpi: %u processor(s) beyond MAXCPU=%u DROPPED -- "
-		    "raise MAXCPU to use them\n", dropped,
+		    "raise MAXCPU to use them\n", mt.mt_dropped,
 		    (unsigned int)MAXCPU);
 }
 

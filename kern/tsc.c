@@ -117,3 +117,13 @@ tsc_to_us(uint64_t cycles)
 		return ((cycles * 1000000ULL) / tsc_freq_hz);
 	return ((cycles / tsc_freq_hz) * 1000000ULL);
 }
+
+/* The other way: the cycles `us' microseconds take, by the same rule. */
+uint64_t
+tsc_from_us(uint64_t us)
+{
+
+	if (us < ((uint64_t)1 << 30))		/* us * hz fits to 16 GHz */
+		return ((us * tsc_freq_hz) / 1000000ULL);
+	return ((us / 1000000ULL) * tsc_freq_hz);
+}

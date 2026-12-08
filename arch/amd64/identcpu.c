@@ -139,6 +139,8 @@ static const unsigned int	cpufeat_ap_match[] = {
 	CPUFEAT_MCE,
 	CPUFEAT_MCA,
 	CPUFEAT_PCID,
+	CPUFEAT_X2APIC,
+	CPUFEAT_TSCDL,
 	CPUFEAT_FSGSBASE,
 	CPUFEAT_SMEP,
 	CPUFEAT_SMAP,
@@ -298,6 +300,15 @@ cpu_initial_apic_id(void)
 	uint32_t	ecx;
 	uint32_t	edx;
 
+	/*
+	 * Leaf 0xB has all 32 bits of it, leaf 1 the low eight; a leaf 0xB
+	 * that is not implemented answers zero in EBX.
+	 */
+	if (cpu_ident.ci_max_leaf >= 0xB) {
+		cpuid_count(0xB, 0, &eax, &ebx, &ecx, &edx);
+		if (ebx != 0)
+			return (edx);
+	}
 	cpuid_count(1, 0, &eax, &ebx, &ecx, &edx);
 	return (CPUID_1_EBX_APICID(ebx));
 }

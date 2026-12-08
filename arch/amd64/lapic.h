@@ -25,48 +25,75 @@
  * "virtual wire" setup firmware left is not relied on: lapic_init programs
  * the legacy pins together with the enable.
  *
- * xAPIC (MMIO) only.  A machine that hands over an APIC already in x2APIC
- * mode would fault on these reads, so lapic_init checks and refuses.
+ * Two ways to reach the registers, one per machine.  xAPIC: a page of
+ * memory, an 8-bit id, an interrupt command in two registers that must be
+ * seen to leave.  x2APIC: the same registers as MSRs, a 32-bit id, a
+ * command in one write.  The boot CPU chooses (lapic_init) and every other
+ * follows; nothing outside lapic.c knows which, only which processors can
+ * be named (lapic_addressable).
+ *
+ * Two ways to drive the timer as well: the APIC's own counter, whose rate
+ * has to be measured, or an interrupt when the TSC reaches a value written
+ * to an MSR.  lapic_timer_probe picks; the tick is the same either way.
+ *
+ * Neither x2APIC nor the deadline timer is taken on CPUID's word.  A
+ * hypervisor can pass the host's bits through to a virtual APIC that has
+ * neither, so the switch to x2APIC may be refused and a deadline must be
+ * seen to arrive before the timer is run on them.
  */
 
 /* Its vectors, the timer's and the spurious one, are in intr.h. */
 
 /*
- * Find this CPU's APIC, map its registers uncacheable, software-enable it
- * and program the legacy pins: LINT1 = NMI everywhere, LINT0 = ExtINT on
- * the boot CPU (so the 8259 keeps reaching it) and masked on APs.  Records
- * the hardware APIC id in the per-CPU block.  Needs pmap; call with
- * interrupts off, since it rewires the interrupt path.
+ * On the boot CPU: choose the mode, map the registers if they are memory,
+ * then lapic_init_cpu.  Needs pmap and trap_init; call with interrupts
+ * off, since it rewires the interrupt path.
  *
- * Returns false and leaves the APIC alone if there is none or it is one
- * this code will not drive.  The kernel then boots on the 8259 alone and
- * cannot start a second CPU.
+ * Returns false and leaves the APIC alone if there is none.  The kernel
+ * then boots on the 8259 alone and cannot start a second CPU.
  */
 bool		lapic_init(void);
 
 /*
- * Measure the APIC timer's counting rate against the TSC (not the PIT,
- * whose interrupts arrive in bursts), then run it briefly and count what
- * is delivered.  Needs the TSC calibrated and interrupts on.  Leaves the
- * timer masked and spends nobody's slice; lapic_timer_start starts it.
+ * The calling CPU's half: put its APIC in the mode the boot CPU chose,
+ * software-enable it and program the legacy pins -- LINT1 = NMI
+ * everywhere, LINT0 = ExtINT on the boot CPU (so the 8259 keeps reaching
+ * it) and masked on the others.  Records the hardware APIC id in the
+ * per-CPU block.  An AP calls this alone.
+ */
+void		lapic_init_cpu(void);
+
+/*
+ * Whether a processor with this APIC id can be sent an interrupt command,
+ * and so started: any id in x2APIC mode, 0-254 in xAPIC, whose destination
+ * field is a byte.  After lapic_init.
+ */
+bool		lapic_addressable(uint32_t apic_id);
+
+/*
+ * Find out how this machine's timer can be driven and prove it delivers.
+ * A TSC deadline is tried first, where CPUID offers the mode; otherwise the
+ * counter's rate is measured against the TSC (not the PIT, whose
+ * interrupts arrive in bursts) and it is run briefly, its interrupts
+ * counted.  Needs the TSC calibrated and interrupts on.  Leaves the timer
+ * masked and spends nobody's slice; lapic_timer_start starts it.
  */
 void		lapic_timer_probe(void);
 
 /*
- * Hand the slice debit from the PIT to this CPU's timer, run periodic at
- * the PIT's rate so PREEMPT_QUANTUM_TICKS keeps its meaning.  After
- * lapic_timer_probe, which supplies the counting rate.
+ * Hand the slice debit from the PIT to this CPU's timer, ticking at the
+ * PIT's rate so PREEMPT_QUANTUM_TICKS keeps its meaning.  After
+ * lapic_timer_probe, which says how the timer is driven.
  *
  * Returns false, leaving preemption with the PIT, if there is no APIC,
- * no measured rate, or no PIT rate to match.
+ * no timer the probe could vouch for, or no PIT rate to match.
  */
 bool		lapic_timer_start(void);
 
 /*
- * The same timer on an AP, at the rate the boot CPU measured; only the
- * arming half, as the PIT never debited an AP's slice.  Returns false if
- * the boot CPU never made the hand-over, in which case no AP is
- * preempted at all.
+ * The same timer on an AP, driven as the boot CPU's is; only the arming
+ * half, as the PIT never debited an AP's slice.  Returns false if the boot
+ * CPU never made the hand-over, in which case no AP is preempted at all.
  */
 bool		lapic_timer_start_ap(void);
 
@@ -77,7 +104,8 @@ bool		lapic_timer_preempting(void);
  * Print, one line per CPU, what each timer has delivered since the
  * hand-over: its rate over TSC time and the slice that rate implies --
  * PREEMPT_QUANTUM_TICKS is 20 ms only while ticks arrive at the rate
- * asked.  The PIT's count over the same span is printed beside them.
+ * asked -- and call out one that has stopped.  The PIT's count over the
+ * same span is printed beside them.
  */
 void		lapic_timer_report(void);
 
@@ -93,7 +121,8 @@ uint32_t	lapic_id(void);
 
 /*
  * Physical address of the register page per IA32_APIC_BASE, or zero if
- * never mapped; the ACPI probe checks the MADT against it.
+ * never mapped (no APIC, or x2APIC); the ACPI probe checks the MADT
+ * against it.
  */
 uint64_t	lapic_base_pa(void);
 
@@ -126,11 +155,5 @@ bool		lapic_ipi_vector(uint32_t apic_id, uint8_t vec);
  * arrives through the NMI gate whatever RFLAGS.IF says (trap.h).
  */
 bool		lapic_ipi_nmi(uint32_t apic_id);
-
-/*
- * APIC timer counting rate in ticks per second at the probe's divisor,
- * as measured on the boot CPU.  Zero until lapic_timer_probe has run.
- */
-uint32_t	lapic_timer_hz(void);
 
 #endif /* !_MACHINE_LAPIC_H_ */

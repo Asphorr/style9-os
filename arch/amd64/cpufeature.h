@@ -166,7 +166,10 @@ void		cpu_identify_print(void);
  */
 void		cpu_identify_ap(void);
 
-/* The calling CPU's APIC id as CPUID reports it, before any APIC is up. */
+/*
+ * The calling CPU's APIC id as CPUID reports it, before any APIC is up.
+ * After cpu_identify.
+ */
 uint32_t	cpu_initial_apic_id(void);
 
 /* "smap", or NULL for a feature with no name here. */

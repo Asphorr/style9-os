@@ -135,12 +135,21 @@ struct cpu {
 	volatile unsigned int	 cp_quantum_used;	/* (i) timer ticks  */
 
 	/*
-	 * Ticks this CPU's APIC timer has delivered, and the TSC when it was
-	 * armed.  Per-CPU: one machine-wide counter would run N times fast
-	 * with N CPUs ticking into it.
+	 * Ticks this CPU's APIC timer has delivered, the TSC at the latest and
+	 * the TSC when it was armed.  Per-CPU: one machine-wide counter would
+	 * run N times fast with N CPUs ticking into it.
+	 *
+	 * A timer on TSC deadlines (lapic.c) also keeps when its next tick is
+	 * due -- zero while it is not running on them -- how many it skipped
+	 * because a whole period had already gone by, and the longest a tick
+	 * waited to be taken, which is the longest interrupts were off here.
 	 */
 	volatile uint64_t	 cp_timer_ticks;	/* (a)              */
+	volatile uint64_t	 cp_timer_last;		/* (a) TSC at a tick */
 	uint64_t		 cp_timer_start;	/* (c) TSC at arm   */
+	uint64_t		 cp_timer_deadline;	/* (i) TSC, the next */
+	uint64_t		 cp_timer_missed;	/* (i) ticks skipped */
+	uint64_t		 cp_timer_late;		/* (i) cycles, most  */
 
 	/* Context switches performed here: where the work went. */
 	volatile uint64_t	 cp_switches;		/* (i)              */

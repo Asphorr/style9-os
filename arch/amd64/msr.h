@@ -20,6 +20,7 @@
 #define	MSR_MCG_CAP		0x00000179
 #define	MSR_MCG_STATUS		0x0000017A
 #define	MSR_MCG_CTL		0x0000017B
+#define	MSR_TSC_DEADLINE	0x000006E0	/* IA32_TSC_DEADLINE    */
 #define	MSR_EFER		0xC0000080
 #define	MSR_STAR		0xC0000081
 #define	MSR_LSTAR		0xC0000082
@@ -39,6 +40,12 @@
 #define	APIC_BASE_EXTD		SR_BIT(10)	/* x2APIC mode enabled      */
 #define	APIC_BASE_EN		SR_BIT(11)	/* APIC globally enabled    */
 #define	APIC_BASE_ADDR_MASK	0x000FFFFFFFFFF000
+
+/*
+ * In x2APIC mode the local APIC's registers are MSRs: the one at offset
+ * `reg' of the xAPIC page is 0x800 plus a sixteenth of it.
+ */
+#define	MSR_X2APIC(reg)		(0x800 + ((reg) >> 4))
 
 /*
  * Machine-check architecture: one bank of four MSRs per error source,

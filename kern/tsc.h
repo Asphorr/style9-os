@@ -31,6 +31,7 @@ uint64_t	tsc_anchor_cycles(void);
 uint64_t	tsc_anchor_ticks(void);
 uint64_t	tsc_to_ns(uint64_t cycles);
 uint64_t	tsc_to_us(uint64_t cycles);
+uint64_t	tsc_from_us(uint64_t us);
 
 static inline uint64_t
 tsc_read(void)
