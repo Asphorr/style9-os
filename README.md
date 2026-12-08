@@ -57,6 +57,7 @@ so a flat `fs/` had stopped saying which files belonged to what.
 | cpu | `arch/amd64/identcpu.c`, `cpufeature.h`, `specialreg.h`, `cpufunc.h` | one pass over CPUID at boot into a feature table (`cpu_has(CPUFEAT_SMAP)`), the vendor, model and brand logged, the features the kernel cannot run without checked by name, and every application processor checked against the boot one; every control-register, EFER, RFLAGS, XCR0 and page-fault bit by name, and the privileged instructions as inlines.  `boot.S` stops with a message, not a reset, on a CPU without long mode or NX |
 | traps | `arch/amd64/trap.c`, `idt.c`, `isr.S` | exceptions claimed through `trap_install`, the rest retiring the thread or panicking with a symbolicated autopsy.  #DF, NMI and #MC run on stacks of their own (IST), so a stack that ran out or an NMI on the first instruction after SYSCALL is reported, not a silent reset; NMI sources share the vector through `nmi_install`; #MC reads the MCA banks.  The GS base is the kernel's only in the kernel: SWAPGS on every entry and exit, and NMI, #DF and #MC ask the MSR which base is live, so a ring-3 `mov %ax, %gs` cannot take the kernel's per-CPU block away.  Every return to ring 3 is checked for a RIP and RSP in the user half, and SYSCALL masks TF, AC, NT and IOPL, so ring 3 cannot single-step the kernel's entry or turn SMAP off for a call.  With UMIP, ring 3 cannot ask where the GDT and IDT are either.  A Darwin process the kernel retires for a fault dies of the signal XNU would send; `archprobe` tries each of these from ring 3 |
 | irqs | `arch/amd64/intr.c` | one record per vector, the layout in `intr.h`: 8259 lines, a pool for MSI (`intr_vector_alloc` / `intr_vector_free`), the IPIs and the APIC timer, each named and counted -- `intr` in the kernel shell, and at the end of boot |
+| lapic | `arch/amd64/lapic.c` | each CPU's own interrupt controller: the timer that debits its slice, and the IPIs.  x2APIC mode (registers as MSRs, 32-bit ids, a command in one write) where the machine arrives in it or will enter it, xAPIC where not; the timer on TSC deadlines where one is seen to arrive, on the measured counter where not.  Neither is taken on CPUID's word |
 | pic, pit | `arch/amd64/pic.c`, `pit.c` | 8259 remap to 0x20/0x28, PIT @ 100 Hz with quantum tracking |
 | clock | `kern/tsc.c`, `clock.c` | rdtsc + PIT-anchored calibration, `uptime_ms`, busy-sleep |
 | memory map | `kern/memmap.c` | parses MB1 / MB2 / PVH boot info into one sorted table |
@@ -132,7 +133,12 @@ each, which is what a filesystem change is held to.  Both take `-Accel
 whpx` (with a named model, e.g. `-Cpu Skylake-Client-v1`) to run on the
 host's own processor instead of QEMU's emulator: four CPUs truly at once,
 faults the emulator does not raise, and PCIDs, which it does not model.
-The emulator's `-Cpu max` is the one with UMIP.
+The emulator's `-Cpu max` is the one with UMIP and x2APIC.
+
+`tools/bochs.sh` boots the same kernel in Bochs, through GRUB, and tallies
+it the same way.  Bochs is the one machine here with a TSC-deadline timer,
+it has x2APIC, PCIDs, SMAP and SMEP beside it, and it holds the APIC to the
+manual where QEMU is lenient.  What it needs is at the top of the script.
 
 `make hostcheck` runs the **APFS subsystem and its self-tests on the
 host**, with no kernel and no QEMU: `fs/apfs` reaches outside itself for
@@ -1039,6 +1045,10 @@ The earlier defect looked nothing like it: there the APIC ran 10% *ahead* of
 the PIT, and a disagreement between the two clocks is what a mis-programmed
 timer looks like. Agreement means the host; disagreement means us.
 
+(Agreement turned out to mean the kernel as well, once there was a timer that
+could tell the two apart: see *What the deadline could say that the counter
+could not*.)
+
 What makes this a check rather than a gauge is that the ladder already had a
 test that cannot pass without it. `stress_preempt` spawns CPU-bound threads
 that never yield and requires that every one of them made progress and that
@@ -1409,10 +1419,11 @@ bit, a component XCR0 does not enable, a compacted-format bit or a reserved
 header byte would each be a #GP in ring 0. The old frame's FXRSTOR already was
 one for MXCSR, on hardware; QEMU's TCG loads the bits without complaint, which
 is why `archprobe` checks the value that comes back rather than whether the
-machine stayed up. Under WHPX the restore is the host processor's own, which
-does fault, and the check passes there too. A variant kernel that switches
-with FXSAVE on an AVX CPU fails both `fpu-switch` (**256 bytes lost: the
-sixteen upper halves**) and archprobe's ymm check.
+machine stayed up. Under WHPX the restore is the host processor's own: the
+check passes there too, and a variant kernel that restores MXCSR as the frame
+gave it takes **#GP in ring 0, in `fpu_restore_user`**. A variant kernel that
+switches with FXSAVE on an AVX CPU fails both `fpu-switch` (**256 bytes lost:
+the sixteen upper halves**) and archprobe's ymm check.
 
 ## A segment base for every thread
 
@@ -1460,6 +1471,14 @@ still there after interrupts, switches and a system call. `tlsprobe` is the
 compiler's own code for `__thread`, pthread keys and errno, and their fate
 across a fork.
 
+A variant kernel whose switch does not load the incoming thread's bases did
+not fail that check: it killed the checker. `archprobe` itself came back from
+its sleep onto a processor holding a child's base, wrote errno through it and
+died of SIGSEGV -- printing nothing, so the boot's tally read **0 FAIL** with
+the rest of its checks simply missing. A Darwin program that dies of a signal
+with no parent to wait for it is now said by the kernel (`died of signal 11
+with no parent to tell`) and counted by `tools/accept.ps1`.
+
 ## A task keeps its TLB
 
 A CR3 load drops every translation that is not global. So a task that was
@@ -1487,8 +1506,8 @@ back and forth: each must read its own, also when it returns under the name
 it kept; a page swapped under the one that is not loaded must be seen on
 return, which is exactly the stale entry a kept name would serve; and the
 names must survive running out. A variant kernel without the zeroing **reads
-the old page there**. Over a boot through the demos, **83,520 switches to a
-task kept its entries and 1,345 started clean**. QEMU's emulator does not
+the old page there**. Over a boot through the demos, **83,579 switches to a
+task kept its entries and 1,324 started clean**. QEMU's emulator does not
 model PCIDs, so this runs under WHPX, on the host's own processor.
 
 ## What ring 3 may not ask
@@ -1497,7 +1516,150 @@ SGDT, SIDT, SLDT, SMSW and STR are unprivileged by an accident of history: a
 program can ask where the kernel's GDT, IDT and TSS are, which is of use only
 to an attack. CR4.UMIP makes them fault in ring 3, and costs the kernel
 nothing. It is set next to SMAP and SMEP, on every CPU; `archprobe` runs SIDT
-in a child and expects SIGSEGV where CPUID says the CPU has it.
+in a child and expects SIGSEGV where CPUID says the CPU has it. With the bit
+left clear the child reads the register and exits normally, and the check
+fails.
+
+## The APIC through its other door
+
+A local APIC can be spoken to two ways. In xAPIC mode its registers are a page
+of memory, an id is a byte, and a command to another processor is two
+registers -- the destination, then the command -- with a bit to poll until the
+message has left. In x2APIC mode the same registers are MSRs, an id is 32
+bits, and a command is one write. This kernel spoke the first and refused a
+machine that arrived in the second, which is where firmware puts one as soon
+as some processor's id does not fit the byte.
+
+It speaks both. The difference is four small functions in `lapic.c` -- read a
+register, write one, read the id, send a command -- and one question the rest
+of the kernel may ask: can a processor with this id be named at all
+(`lapic_addressable`). The MADT walk puts it to both kinds of processor entry,
+the one with a byte for the id and the x2APIC one it used to count and leave
+down.
+
+**CPUID is asked and not believed.** Under WHPX the guest sees the host's
+x2APIC bit over a virtual APIC that has no such mode, and the write that would
+enter it is a #GP. So that one write goes through `wrmsr_safe` -- the
+page-fault probes' recovery, which now answers a #GP too when the instruction
+that took it is a WRMSR -- and a refusal is a line in the log and xAPIC mode,
+where a plain WRMSR is a panic in the driver's first lines:
+
+	lapic: CPUID offers x2APIC and the switch to it was refused (#GP)
+	       -- staying in xAPIC mode
+
+The two-register command had a hole in it. Nothing kept an interrupt from
+landing between the destination and the command, and whatever that interrupt
+led to -- its handler, or a thread it gave the CPU to -- could send a command
+of its own, after which the first one left for the second one's destination.
+Every sender but one had interrupts off already; the one was the boot CPU
+starting the others. They are off across the pair now, inside the function
+that writes it, and in x2APIC mode there is no pair.
+
+QEMU's `-cpu max` takes the switch. Given a fourth processor at APIC id 256,
+its firmware hands the machine over already in x2APIC mode and describes that
+processor in an x2APIC entry, and the kernel starts it there:
+
+	lapic: x2APIC mode, as the firmware left it -- the registers are
+	       MSRs, an id is 32 bits
+	acpi:   lapic id 2 (acpi id 2)
+	acpi:   lapic id 256 (acpi id 256)
+	lapic: id=256 version=0x14, 6 LVT entries, x2APIC, legacy pins wired
+	mp: 3 of 3 application processor(s) running kernel code, 4 cpu(s)
+	    online
+
+A variant kernel that puts the destination in the wrong half of the one
+register sends its first INIT to processor 0, which is the one sending it,
+and the boot ends on that line.
+
+## A tick that is told when
+
+The APIC's timer was its counter: load a number, be interrupted when it
+reaches zero, reload. Nothing documents the clock that counter runs on, so the
+kernel measures it against the TSC for a tenth of a second at boot, and a
+measurement a percent off is a tick a percent off for as long as the machine
+is up.
+
+A CPU with the TSC-deadline mode takes the question away. A TSC value goes
+into an MSR and the interrupt comes when the TSC gets there: the unit is the
+TSC's own, and there is nothing to calibrate. It is one shot, so every tick
+arms the next -- one period after the last *was due*, not after it was taken,
+so a late interrupt moves no tick after it and the rate holds over any span.
+When a whole period has already gone by, those ticks are skipped and counted
+rather than delivered in a burst, which would spend a slice in no time.
+
+**This mode is not taken on CPUID's word either.** WHPX shows the host's bit
+for it too, over a timer entry that will not hold the mode. The kernel sets
+one deadline two milliseconds out and runs the timer this way only if the
+entry held the mode and the interrupt came, and not before it was due;
+otherwise it measures the counter as before. And a counter that delivers
+nothing in its own trial run is no longer given the slice either: the PIT,
+which was just seen to tick, keeps it.
+
+	lapic: timer runs on TSC deadlines -- one set 2000 us out arrived
+	       2 us after it was due
+	lapic: timer on TSC deadlines at 100 Hz (799744 cycles per tick),
+	       this CPU debits its own slice now -- 2 tick(s), 20 ms
+
+	lapic: CPUID offers a TSC-deadline timer and the APIC will not be
+	       put in that mode -- using the counter
+
+The first pair is Bochs and the last line is WHPX. Told to give the guest
+QEMU's own APIC instead of the hypervisor's (`-accel
+whpx,kernel-irqchip=off`), the same machine says no the other way: the entry
+holds the mode, the MSR takes the value, and the deadline `had not arrived
+after 100 ms`. A variant kernel that believes CPUID arms a timer that never
+fires, and stops at the first test whose threads wait to be preempted.
+
+A one-shot timer that loses one interrupt stays lost, the next being armed
+from the last, so the per-CPU report now names a timer that has gone quiet. A
+variant whose tick does not arm the next fails `stress_preempt` with **worker
+starvation**, as a kernel with no preemption should.
+
+### What the deadline could say that the counter could not
+
+A deadline knows when it was due, which turns the report from a gauge into a
+count:
+
+	lapic: cpu 0 ticked 21706 in 225272 ms -- 96 Hz of 100 asked, slice
+	       20756 us; 821 skipped, a period or more late, the latest taken
+	       229055 us after it was due
+
+21,706 taken and 821 skipped are 22,527, and 225.27 seconds are 22,527
+periods: every tick is accounted for. *The slice changes hands*, above, read
+a rate like "96 Hz of 100" as the host stalling the guest, because the PIT
+fell behind by the same amount. **This is Bochs, whose clock is the count of
+instructions it has executed; nothing can stall it.** The timer's is the
+highest vector in use, so once pending it waits for nothing but RFLAGS.IF, and
+those 821 periods are the kernel's own: it runs its system calls with
+interrupts off, and some of them run for longer than a tick. The longest here
+was 229 ms of that machine's time, which at the 80 million instructions a
+second Bochs was set to is some eighteen million instructions. The PIT, which
+is still the clock, lost the same 4%. Both chips falling behind together does
+mean something outside the timers -- it had simply never been possible to tell
+the host from the kernel.
+
+### A third machine
+
+None of this can be seen in QEMU: its emulator has no deadline timer at all,
+and under WHPX there is the bit and not the timer. Bochs has both modes, so
+`tools/bochs.sh` boots the kernel there, through GRUB and the multiboot2
+header nothing had booted through before. The whole ladder passes on four
+processors with x2APIC, the deadline timer, PCIDs, SMAP and SMEP on at once --
+**184 PASS, 0 FAIL, apfsck clean** -- and again with either of the two held
+back, xAPIC with deadlines and x2APIC with the counter.
+
+It found a bug before any of the new code ran. The old kernel's proof that the
+timer delivers reported, in Bochs,
+
+	lapic: timer delivered 0 interrupt(s) at 100 Hz, want about 20 (the
+	       PIT delivered 20)  *** NOTHING ARRIVED ***
+
+The check wrote the count and then made the timer periodic, and a write that
+changes the timer's mode disarms it and clears the count. The manual says so;
+the comment on the function that arms the timer for good said to write the
+LVT entry first, and that function did; QEMU does not model it. On hardware
+the check would have vouched for nothing while the timer it was checking
+worked.
 
 ## Four processors, one runqueue
 

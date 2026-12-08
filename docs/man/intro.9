@@ -48,6 +48,10 @@ exception.
 .It Sy irqs
 One record per vector: 8259 lines, an MSI pool, the IPIs and the APIC
 timer, each named and counted.
+.It Sy lapic
+Each CPU's own interrupt controller, in x2APIC mode where the machine
+will enter it and xAPIC where not; its timer on TSC deadlines where one
+is seen to arrive and on the measured counter where not.
 .It Sy memory
 .Xr pmm 9
 .Pq bitmap page allocator ,
