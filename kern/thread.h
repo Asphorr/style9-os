@@ -13,6 +13,7 @@
 #include <stdint.h>
 
 #include "cpu.h"
+#include "pcb.h"
 #include "port.h"
 #include "queue.h"
 #include "spinlock.h"
@@ -280,6 +281,12 @@ struct thread {
 	 */
 	void			*th_fpu;
 	void			*th_fpu_mem;
+
+	/*
+	 * The rest of what the processor holds for this thread (machine/
+	 * pcb.h): ring 3's segment bases.
+	 */
+	struct pcb		 th_pcb;
 };
 
 /*

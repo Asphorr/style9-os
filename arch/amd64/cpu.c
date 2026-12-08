@@ -14,6 +14,7 @@
 #include "kprintf.h"
 #include "msr.h"
 #include "panic.h"
+#include "pcb.h"
 #include "sched.h"
 #include "smap.h"
 #include "specialreg.h"
@@ -44,7 +45,6 @@ cpu_bsp_init(void)
 {
 
 	wrmsr(MSR_GS_BASE, (uint64_t)(uintptr_t)&cpus[0]);
-	wrmsr(MSR_KERNEL_GS_BASE, 0);	/* ring 3's, swapped in on exit */
 	cpu_identify();
 
 	/*
@@ -68,6 +68,8 @@ cpu_bsp_init(void)
  *			   switch (and no OSXSAVE or XCR0: on the first XSAVE).
  *	no CR4.PGE	-- the kernel's entries are flushed at every CR3
  *			   load there: correct, only slower.
+ *	no CR4.FSGSBASE	-- #UD on the first switch away from a ring-3
+ *			   thread (RDFSBASE), where the boot CPU has it on.
  *	no CR4.SMAP	-- kernel dereferences of user pointers do not fault,
  *			   on that CPU only.
  *	no EFER.SCE	-- #UD on the first system call made there.
@@ -78,10 +80,10 @@ cpu_bsp_init(void)
  * aptramp.S, in the write that turns paging on.
  *
  * The boot CPU does not call this: it gets CR0.WP from boot.S and the rest
- * from kmain.  fpu_init, syscall_init and trap_init call the same per-CPU
- * halves used here, so each fact has one copy; smap_enable_runtime and
- * smep_enable set their CR4 bits on the boot CPU, and smap_init_cpu copies
- * each one only where the kernel turned it on.
+ * from kmain.  fpu_init, syscall_init, pcb_init and trap_init call the same
+ * per-CPU halves used here, so each fact has one copy; smap_enable_runtime
+ * and smep_enable set their CR4 bits on the boot CPU, and smap_init_cpu
+ * copies each one only where the kernel turned it on.
  */
 void
 cpu_state_init(void)
@@ -103,6 +105,7 @@ cpu_state_init(void)
 	fpu_init_cpu();
 	smap_init_cpu();
 	syscall_init_cpu();
+	pcb_init_cpu();
 	trap_init_cpu();
 }
 

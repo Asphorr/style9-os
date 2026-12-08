@@ -29,10 +29,10 @@
  * (isr_paranoid), since they can land on either side of a SWAPGS with CS
  * already the kernel's.
  *
- * The user's base is not saved per thread: every descriptor ring 3 can
- * load has base zero and WRGSBASE is off, so it is zero for every thread.
- * The day a thread wants TLS through %gs (a Darwin binary does), the
- * switch saves and restores IA32_KERNEL_GS_BASE.
+ * Ring 3's base is per thread (machine/pcb.h): a Darwin program keeps its
+ * thread-local storage behind it.  cp_user_gsbase and cp_user_fsbase say
+ * what this CPU's registers hold for ring 3, so a switch writes one only
+ * when the incoming thread's differs.
  */
 
 /*
@@ -103,6 +103,14 @@ struct cpu {
 
 	/* The pmap in this CPU's CR3 (pmap_activate). */
 	struct pmap		*cp_pmap;		/* (i)              */
+
+	/*
+	 * Ring 3's FS and GS bases as this CPU's registers hold them, and how
+	 * often a switch had to write one (pcb.c).
+	 */
+	uint64_t		 cp_user_fsbase;	/* (i)              */
+	uint64_t		 cp_user_gsbase;	/* (i)              */
+	uint64_t		 cp_user_base_loads;	/* (i)              */
 
 	/*
 	 * Where a kernel #PF resumes while trap_probe touches an address it
@@ -205,9 +213,9 @@ void		cpu_bsp_init(void);
 
 /*
  * The per-CPU control registers and MSRs this kernel depends on: CR0.WP,
- * the FPU's CR0/CR4 bits, CR4.SMAP and the four SYSCALL MSRs.  For an AP,
- * which inherits none of the boot CPU's; each missing one fails silently
- * and elsewhere (symptoms in cpu.c).
+ * the FPU's CR0/CR4 bits, CR4.SMAP, the four SYSCALL MSRs and ring 3's
+ * segment bases.  For an AP, which inherits none of the boot CPU's; each
+ * missing one fails silently and elsewhere (symptoms in cpu.c).
  */
 void		cpu_state_init(void);
 

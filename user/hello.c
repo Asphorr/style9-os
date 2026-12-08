@@ -14,6 +14,8 @@
  *	5. bootstrap_lookup("kernel_task") + GET_INFO chained call
  *	6. OOL round-trip via svc/echool (FNV-1a checksum)
  *	7. vm_allocate + write + read back + vm_deallocate
+ *	7b. sysarch: the thread's FS and GS bases set, read through and
+ *	   read back; a kernel address refused
  *	8. OOL round-trip with deallocate=1 (kernel releases sender range)
  *	9. NO_SENDERS notification fires when last SEND drops
  *     10. port set: insert + extract introspection + recv across two members
@@ -294,6 +296,67 @@ demo_vm_allocate(void)
 		return (15);
 	}
 	printf("  vm_deallocate: OK (zero-filled, writable, released)\n");
+	return (0);
+}
+
+/*
+ * SYS_SYSARCH: the thread's own FS and GS bases.  A SysV program keeps its
+ * thread-local storage behind %fs, a Darwin one behind %gs; here each is
+ * pointed at a cell and read through, before and after the scheduler has
+ * had the thread off the CPU.  A base that is not a ring-3 address must be
+ * refused and change nothing.
+ */
+static int
+demo_sysarch(void)
+{
+	static uint64_t	cell[2] = { 0x7366626173650001ULL,
+			    0x6773626173650002ULL };
+	uint64_t	base;
+	uint64_t	f;
+	uint64_t	g;
+	int		i;
+
+	if (syscall2(SYS_SYSARCH, AMD64_SET_FSBASE, (long)&cell[0]) != 0 ||
+	    syscall2(SYS_SYSARCH, AMD64_SET_GSBASE, (long)&cell[1]) != 0) {
+		printf("  sysarch: FAIL a base could not be set\n");
+		return (181);
+	}
+	for (i = 0; i < 4; i++) {
+		__asm__ __volatile__("movq %%fs:0, %0" : "=r"(f));
+		__asm__ __volatile__("movq %%gs:0, %0" : "=r"(g));
+		if (f != cell[0] || g != cell[1]) {
+			printf("  sysarch: FAIL %%fs:0 or %%gs:0 read 0x%llx, "
+			    "0x%llx on pass %d\n", (unsigned long long)f,
+			    (unsigned long long)g, i);
+			return (182);
+		}
+		(void)poll_turn();
+	}
+
+	base = 0;
+	if (syscall2(SYS_SYSARCH, AMD64_GET_GSBASE, (long)&base) != 0 ||
+	    base != (uint64_t)(uintptr_t)&cell[1]) {
+		printf("  sysarch: FAIL the gs base read back as 0x%llx\n",
+		    (unsigned long long)base);
+		return (183);
+	}
+	if (syscall2(SYS_SYSARCH, AMD64_SET_FSBASE,
+	    (long)0xFFFF800000000000ULL) != SYS_E_INVAL ||
+	    syscall2(SYS_SYSARCH, AMD64_GET_FSBASE, (long)&base) != 0 ||
+	    base != (uint64_t)(uintptr_t)&cell[0]) {
+		printf("  sysarch: FAIL a kernel address was taken for a base\n");
+		return (184);
+	}
+	if (syscall2(SYS_SYSARCH, 99, 0) != SYS_E_NOSYS) {
+		printf("  sysarch: FAIL an unknown operation was not refused\n");
+		return (185);
+	}
+
+	(void)syscall2(SYS_SYSARCH, AMD64_SET_FSBASE, 0);
+	(void)syscall2(SYS_SYSARCH, AMD64_SET_GSBASE, 0);
+	printf("  sysarch: PASS the thread's fs and gs bases were set, read "
+	    "through %%fs and %%gs across four sleeps, read back, and a "
+	    "kernel address refused\n");
 	return (0);
 }
 
@@ -2626,6 +2689,10 @@ main(void)
 		return (rv);
 
 	rv = demo_vm_allocate();
+	if (rv != 0)
+		return (rv);
+
+	rv = demo_sysarch();
 	if (rv != 0)
 		return (rv);
 

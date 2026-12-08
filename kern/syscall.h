@@ -54,6 +54,7 @@
 #define	SYS_SPAWN_ARGS		27	/* (name, char *const argv[], argc, mach_port_name_t *out) -> task_id */
 #define	SYS_CONS_FEED		28	/* (const char *buf, size_t len) -> bytes fed */
 #define	SYS_MSG_SEND_TIMED	29	/* (struct mach_msg_header *, ms) -> 0/err */
+#define	SYS_SYSARCH		30	/* (op, arg) -> 0/err; machine/sysarch.h  */
 
 #define	SYS_E_NOSYS	(-1)
 #define	SYS_E_FAULT	(-2)

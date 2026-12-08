@@ -689,6 +689,8 @@ usermode_launcher(void *arg)
  *
  * The entry point is the image's, so it is checked like any return to
  * ring 3; SWAPGS hands %gs to the user last, as every exit does (cpu.h).
+ * From here the thread is a ring-3 one and its segment bases are loaded
+ * for it (pcb_user_enter).
  */
 __attribute__((noreturn))
 void
@@ -698,6 +700,7 @@ usermode_enter(uint64_t user_rip, uint64_t user_rsp)
 	if (!TRAP_USER_RIP_OK(user_rip))
 		trap_refuse_return(user_rip, "IRETQ to ring 3 at rip");
 	sched_cpu_to_user();
+	pcb_user_enter();
 	__asm__ __volatile__ (
 	    "pushq $0x23		\n"	/* SS               */
 	    "pushq %0			\n"	/* RSP              */
@@ -729,6 +732,7 @@ usermode_enter_forked(uint64_t user_rip, uint64_t user_rsp)
 	if (!TRAP_USER_RIP_OK(user_rip))
 		trap_refuse_return(user_rip, "IRETQ to ring 3 at rip");
 	sched_cpu_to_user();
+	pcb_user_enter();
 	__asm__ __volatile__ (
 	    "pushq $0x23		\n"	/* SS               */
 	    "pushq %0			\n"	/* RSP              */
@@ -877,6 +881,8 @@ arch_darwin_fork(struct syscall_frame *f)
 	 * masked exception, whatever a vector held across the syscall.
 	 */
 	fpu_save(th->th_fpu);
+	/* And where its thread-local storage is: the copy is at the same VA. */
+	pcb_fork(&th->th_pcb);
 	pid = (long)child->t_id;
 	thread_start(th);
 
@@ -927,6 +933,7 @@ arch_darwin_execve(const unsigned char *image, unsigned long image_size,
 
 	/* The new image's registers start clean, not as the old one left them. */
 	fpu_reset();
+	pcb_exec();
 
 	f->sf_user_rip    = rip;
 	f->sf_user_rsp    = rsp;

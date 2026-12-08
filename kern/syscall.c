@@ -24,6 +24,7 @@
 #include "smap.h"
 #include "specialreg.h"
 #include "syscall.h"
+#include "sysarch.h"
 #include "task.h"
 #include "thread.h"
 #include "tty.h"
@@ -241,6 +242,8 @@ syscall_dispatch_body(struct syscall_frame *f)
 		return (sys_cons_feed(
 		    (const char *)f->sf_arg0,
 		    (size_t)f->sf_arg1));
+	case SYS_SYSARCH:
+		return (arch_sysarch(f->sf_arg0, f->sf_arg1));
 	default:
 		return (SYS_E_NOSYS);
 	}

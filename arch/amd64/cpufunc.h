@@ -97,6 +97,50 @@ load_xcr(uint32_t reg, uint64_t v)
 	    "d" ((uint32_t)(v >> 32)) : "memory");
 }
 
+/*
+ * The FS and GS bases by instruction rather than by MSR; #UD unless
+ * CR4.FSGSBASE is set.  The GS forms act on whichever base is live -- in
+ * ring 0 the kernel's own (machine/cpu.h).
+ */
+static inline uint64_t
+rdfsbase(void)
+{
+	uint64_t	v;
+
+	__asm __volatile("rdfsbase %0" : "=r" (v));
+	return (v);
+}
+
+static inline void
+wrfsbase(uint64_t v)
+{
+
+	__asm __volatile("wrfsbase %0" : : "r" (v));
+}
+
+/*
+ * Ring 3's GS base, read and written from ring 0: SWAPGS brings it in,
+ * the instruction acts on it, SWAPGS puts the kernel's back.  Interrupts
+ * must be off: one taken between the two would run the kernel on the
+ * user's base, since an entry from ring 0 does not swap.  NMI, #DF and #MC
+ * can still land there and ask the MSR which is live (isr_paranoid).
+ */
+static inline uint64_t
+rdgsbase_user(void)
+{
+	uint64_t	v;
+
+	__asm __volatile("swapgs; rdgsbase %0; swapgs" : "=r" (v));
+	return (v);
+}
+
+static inline void
+wrgsbase_user(uint64_t v)
+{
+
+	__asm __volatile("swapgs; wrgsbase %0; swapgs" : : "r" (v));
+}
+
 static inline uint64_t
 read_rflags(void)
 {

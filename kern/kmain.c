@@ -42,6 +42,7 @@
 #include "mouse.h"
 #include "mouse_drv.h"
 #include "panic.h"
+#include "pcb.h"
 #include "pci.h"
 #include "pic.h"
 #include "pmap.h"
@@ -425,15 +426,16 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	klog(KLOG_LEVEL_DEBUG, "boot", "entering shell");
 
 	syscall_init();
+	pcb_init();
 	smap_init();
 	(void)smap_enable_runtime();
 	(void)smep_enable();
 
 	/*
-	 * Now release the parked processors: CR4.SMAP/SMEP and the SYSCALL
-	 * registers, set just above, are the last per-CPU state a thread
-	 * depends on, and a CPU released earlier would run user threads
-	 * without them.
+	 * Now release the parked processors: CR4.SMAP/SMEP, the SYSCALL
+	 * registers and ring 3's segment bases, set just above, are the last
+	 * per-CPU state a thread depends on, and a CPU released earlier would
+	 * run user threads without them.
 	 */
 	if (mp_release_aps() != 0)
 		sched_smp_selftest();
@@ -511,6 +513,7 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 		ahci_stats();
 		intr_stats();
 		pmap_stats();
+		pcb_stats();
 		kstack_stats();
 		kmem_stats();
 	}

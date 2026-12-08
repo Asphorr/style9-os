@@ -52,6 +52,7 @@ thread_adopt_current(struct task *t, const char *name)
 		kfree(th);
 		return (NULL);
 	}
+	pcb_thread_init(&th->th_pcb);
 
 	spin_init(&th->th_lock, "thread");
 	spin_lock(&threads_lock);
@@ -159,6 +160,7 @@ thread_create(struct task *t, void (*entry)(void *), void *arg,
 		kfree(th);
 		return (NULL);
 	}
+	pcb_thread_init(&th->th_pcb);
 
 	spin_init(&th->th_lock, "thread");
 	spin_lock(&threads_lock);

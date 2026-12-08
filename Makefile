@@ -127,6 +127,8 @@ OBJS	= \
 	$(OBJDIR)/trap.o	\
 	$(OBJDIR)/pit.o		\
 	$(OBJDIR)/pmap.o	\
+	$(OBJDIR)/pcb.o		\
+	$(OBJDIR)/sysarch.o	\
 	$(OBJDIR)/kstack.o	\
 	$(OBJDIR)/smap.o	\
 	$(OBJDIR)/fpu.o		\

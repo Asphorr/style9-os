@@ -132,6 +132,7 @@ static void	switch_pmap_if_needed(struct thread *self, struct thread *next);
 static void	switch_user_kstack(struct thread *next);
 static void	cpu_charge_at(struct thread *th, uint64_t now);
 static void	cpu_switch_charge(struct thread *self, struct thread *next);
+static void	sched_switch(struct thread *self, struct thread *next);
 
 /*
  * Load the incoming task's CR3 if it is not the outgoing one's.  Same-task
@@ -194,6 +195,25 @@ cpu_charge_at(struct thread *th, uint64_t now)
 	else
 		th->th_utime += d;
 	th->th_cpu_mark = now;
+}
+
+/*
+ * The switch itself, the same from every way out of a thread.  The incoming
+ * thread's address space, kernel stack and ring-3 segment bases go in
+ * before thread_switch_asm, so all of them are the running thread's at
+ * every observable point.  Returns when `self' is next switched to -- never,
+ * for a zombie; a new thread starts in thread_trampoline instead.
+ */
+static void
+sched_switch(struct thread *self, struct thread *next)
+{
+
+	cpu_switch_charge(self, next);
+	switch_pmap_if_needed(self, next);
+	switch_user_kstack(next);
+	pcb_switch(&self->th_pcb, &next->th_pcb);
+	thread_switch_asm(&self->th_rsp_save, next->th_rsp_save,
+	    self->th_fpu, next->th_fpu);
 }
 
 /* At a switch, under sched_lock: close `self`'s interval, open `next`'s. */
@@ -530,11 +550,7 @@ thread_yield(void)
 	ctx_switches++;
 	curcpu()->cp_switches++;
 
-	cpu_switch_charge(self, next);
-	switch_pmap_if_needed(self, next);
-	switch_user_kstack(next);
-	thread_switch_asm(&self->th_rsp_save, next->th_rsp_save,
-	    self->th_fpu, next->th_fpu);
+	sched_switch(self, next);
 
 	/* Resumed: release the lock the OTHER thread acquired before switching. */
 	spin_unlock(&sched_lock);
@@ -697,11 +713,7 @@ block_release(int reason, void *target, struct spinlock *external, bool intr)
 	ctx_switches++;
 	curcpu()->cp_switches++;
 
-	cpu_switch_charge(self, next);
-	switch_pmap_if_needed(self, next);
-	switch_user_kstack(next);
-	thread_switch_asm(&self->th_rsp_save, next->th_rsp_save,
-	    self->th_fpu, next->th_fpu);
+	sched_switch(self, next);
 
 	/* Woken by thread_wake; release sched_lock and return. */
 	spin_unlock(&sched_lock);
@@ -1089,11 +1101,7 @@ sched_handoff_zombie(struct thread *self)
 	ctx_switches++;
 	curcpu()->cp_switches++;
 
-	cpu_switch_charge(self, next);
-	switch_pmap_if_needed(self, next);
-	switch_user_kstack(next);
-	thread_switch_asm(&self->th_rsp_save, next->th_rsp_save,
-	    self->th_fpu, next->th_fpu);
+	sched_switch(self, next);
 
 	/* NOTREACHED -- self is zombie. */
 	panic("sched_handoff_zombie: returned from switch");

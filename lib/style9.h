@@ -69,6 +69,13 @@ typedef long long		int64_t;
 #define	SYS_SPAWN_ARGS		27
 #define	SYS_CONS_FEED		28
 #define	SYS_MSG_SEND_TIMED	29
+#define	SYS_SYSARCH		30
+
+/* SYS_SYSARCH operations (mirrors arch/amd64/sysarch.h). */
+#define	AMD64_GET_FSBASE	1	/* (uint64_t *out) */
+#define	AMD64_SET_FSBASE	2	/* (base)          */
+#define	AMD64_GET_GSBASE	3
+#define	AMD64_SET_GSBASE	4
 
 #define	SYS_E_NOSYS		(-1)
 #define	SYS_E_FAULT		(-2)

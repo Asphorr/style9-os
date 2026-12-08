@@ -23,6 +23,7 @@
 #include "macho.h"
 #include "mutex.h"
 #include "panic.h"
+#include "pcb.h"
 #include "pmap.h"
 #include "port.h"
 #include "progreg.h"
@@ -96,6 +97,7 @@ static long	darwin_mach_msg(struct syscall_frame *f);
 static long	darwin_mach_msg_err(long rv, bool sending);
 static long	darwin_mach_rcv_fixup(struct mach_msg_header *umsg,
 		    uint32_t rcv_size, mach_port_name_t rcv_name);
+static long	darwin_mdep(struct syscall_frame *f, uint32_t num);
 static long	darwin_style9(struct syscall_frame *f, uint32_t num);
 static long	darwin_s9_map_image(struct syscall_frame *f);
 static long	darwin_s9_fs_stat(struct syscall_frame *f);
@@ -324,6 +326,8 @@ darwin_dispatch(struct syscall_frame *f)
 		return (darwin_unix(f, num));
 	case DARWIN_SYSCALL_CLASS_MACH:
 		return (darwin_mach(f, num));
+	case DARWIN_SYSCALL_CLASS_MDEP:
+		return (darwin_mdep(f, num));
 	case DARWIN_SYSCALL_CLASS_STYLE9:
 		return (darwin_style9(f, num));
 	default:
@@ -5206,6 +5210,32 @@ darwin_mach_msg(struct syscall_frame *f)
 	kprintf("darwin: MACH mach_msg(option=0x%x) -> KERN_SUCCESS\n",
 	    (unsigned)option);
 	return (darwin_ok(f, DARWIN_MACH_MSG_SUCCESS));
+}
+
+/*
+ * Machine-dependent calls (class DARWIN_SYSCALL_CLASS_MDEP).  One matters:
+ * thread_fast_set_cthread_self sets the calling thread's GS base, behind
+ * which a Darwin program keeps the thread's own data -- %gs:0 is
+ * pthread_self().  As in XNU, an address that is not ring 3's sets the
+ * base to zero rather than failing, and the answer is not an error code:
+ * XNU's is a selector number its 64-bit callers ignore.
+ */
+static long
+darwin_mdep(struct syscall_frame *f, uint32_t num)
+{
+	uint64_t	base;
+
+	switch (num) {
+	case DARWIN_MDEP_set_cthread_self:
+		base = f->sf_arg0;
+		if (!PCB_BASE_OK(base))
+			base = 0;
+		(void)pcb_set_user_base(PCB_SEG_GS, base);
+		return (darwin_ok(f, 0));
+	default:
+		kprintf("darwin: unhandled machdep call %u\n", (unsigned)num);
+		return (darwin_ok(f, DARWIN_KERN_INVALID_ARGUMENT));
+	}
 }
 
 /*

@@ -22,6 +22,7 @@
 #include "lapic.h"
 #include "memmap.h"
 #include "panic.h"
+#include "pcb.h"
 #include "pit.h"
 #include "pmap.h"
 #include "pmm.h"
@@ -404,6 +405,7 @@ cmd_cpu(int argc, char *argv[])
 	}
 
 	cpu_dump();
+	pcb_stats();
 	lapic_timer_report();
 	return (0);
 }

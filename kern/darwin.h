@@ -266,6 +266,13 @@ _Static_assert(sizeof(struct darwin_flock) == 24, "struct flock is 24 bytes");
 #define	DARWIN_KERN_INVALID_ARGUMENT	4
 
 /*
+ * Machine-dependent calls (class 3): indices into xnu's
+ * machdep_call_table64.  thread_fast_set_cthread_self(base) is what
+ * libpthread's _thread_set_tsd_base issues, as 0x3000003.
+ */
+#define	DARWIN_MDEP_set_cthread_self	3
+
+/*
  * style9-private calls (class DARWIN_SYSCALL_CLASS_STYLE9), issued only by
  * our dyld and libSystem.  map_image(const char *path) maps the embedded
  * dylib registered under `path` into the caller's task and returns the
