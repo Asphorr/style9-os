@@ -431,9 +431,10 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	smap_init();
 	(void)smap_enable_runtime();
 	(void)smep_enable();
+	(void)umip_enable();
 
 	/*
-	 * Now release the parked processors: CR4.SMAP/SMEP, the SYSCALL
+	 * Now release the parked processors: CR4.SMAP/SMEP/UMIP, the SYSCALL
 	 * registers and ring 3's segment bases, set just above, are the last
 	 * per-CPU state a thread depends on, and a CPU released earlier would
 	 * run user threads without them.

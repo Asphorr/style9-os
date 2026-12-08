@@ -142,6 +142,7 @@ static const unsigned int	cpufeat_ap_match[] = {
 	CPUFEAT_FSGSBASE,
 	CPUFEAT_SMEP,
 	CPUFEAT_SMAP,
+	CPUFEAT_UMIP,
 	CPUFEAT_XSAVE,
 	CPUFEAT_AVX,
 	CPUFEAT_AVX512F,

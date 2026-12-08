@@ -25,11 +25,18 @@
  * in the boot identity map, whose entries are supervisor-only, so nothing
  * legitimate runs from a user page; a kernel jump through a user-supplied
  * pointer becomes a fault instead of user code at ring 0.
+ *
+ * And User-Mode Instruction Prevention (CR4.UMIP), the third bit of the
+ * kind: SGDT, SIDT, SLDT, SMSW and STR raise #GP in ring 3.  They are
+ * unprivileged by an accident of history and tell a program where the
+ * kernel's GDT, IDT and TSS are -- addresses of use only to an attack.  It
+ * costs the kernel nothing: ring 0 executes them as before.
  */
 
 bool		smap_enabled;
 bool		smap_supported;
 static bool	smep_enabled;		/* (a) set once by smep_enable */
+static bool	umip_enabled;		/* (a) set once by umip_enable */
 
 void
 smap_init(void)
@@ -82,16 +89,36 @@ smep_enable(void)
 }
 
 /*
- * CR4.SMAP and CR4.SMEP are per-CPU; the flags saying they are on are
+ * Set CR4.UMIP on this CPU.  Returns false if the CPU lacks it.  Called
+ * from kmain with the other two, before the APs are released.
+ */
+bool
+umip_enable(void)
+{
+
+	if (!cpu_has(CPUFEAT_UMIP)) {
+		kprintf("umip: not supported by this CPU\n");
+		return (false);
+	}
+	load_cr4(rcr4() | CR4_UMIP);
+	umip_enabled = true;
+	kprintf("umip: enabled (CR4.UMIP=1)\n");
+	return (true);
+}
+
+/*
+ * CR4.SMAP, SMEP and UMIP are per-CPU; the flags saying they are on are
  * not.  A CPU brought up after the enable would otherwise run without
- * them, and that CPU alone would let the kernel touch or run user pages.
+ * them, and that CPU alone would let the kernel touch or run user pages,
+ * or a program read the table registers.
  */
 void
 smap_init_cpu(void)
 {
 	uint64_t	want;
 
-	want = (smap_enabled ? CR4_SMAP : 0) | (smep_enabled ? CR4_SMEP : 0);
+	want = (smap_enabled ? CR4_SMAP : 0) | (smep_enabled ? CR4_SMEP : 0) |
+	    (umip_enabled ? CR4_UMIP : 0);
 	if (want != 0)
 		load_cr4(rcr4() | want);
 }

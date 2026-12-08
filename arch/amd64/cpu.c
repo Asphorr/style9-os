@@ -75,6 +75,8 @@ cpu_bsp_init(void)
  *			   thread (RDFSBASE), where the boot CPU has it on.
  *	no CR4.SMAP	-- kernel dereferences of user pointers do not fault,
  *			   on that CPU only.
+ *	no CR4.UMIP	-- ring 3 can read where the GDT and IDT are, on that
+ *			   CPU only.
  *	no EFER.SCE	-- #UD on the first system call made there.
  *	no CR4.MCE	-- a machine check there shuts the CPU down instead
  *			   of saying what failed.
@@ -85,9 +87,9 @@ cpu_bsp_init(void)
  * The boot CPU does not call this: it gets CR0.WP from boot.S and the rest
  * from kmain.  pmap_bootstrap, fpu_init, syscall_init, pcb_init and
  * trap_init call the same per-CPU halves used here, so each fact has one
- * copy; smap_enable_runtime and smep_enable set their CR4 bits on the boot
- * CPU, and smap_init_cpu copies each one only where the kernel turned it
- * on.
+ * copy; smap_enable_runtime, smep_enable and umip_enable set their CR4 bits
+ * on the boot CPU, and smap_init_cpu copies each one only where the kernel
+ * turned it on.
  */
 void
 cpu_state_init(void)

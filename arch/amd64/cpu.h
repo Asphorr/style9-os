@@ -224,9 +224,9 @@ void		cpu_bsp_init(void);
 
 /*
  * The per-CPU control registers and MSRs this kernel depends on: CR0.WP,
- * paging's and the FPU's CR4 bits, CR4.SMAP, the four SYSCALL MSRs and
- * ring 3's segment bases.  For an AP, which inherits none of the boot
- * CPU's; each missing one fails silently and elsewhere (symptoms in
+ * paging's and the FPU's CR4 bits, CR4.SMAP/SMEP/UMIP, the four SYSCALL
+ * MSRs and ring 3's segment bases.  For an AP, which inherits none of the
+ * boot CPU's; each missing one fails silently and elsewhere (symptoms in
  * cpu.c).
  */
 void		cpu_state_init(void);
