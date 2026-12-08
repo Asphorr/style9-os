@@ -3336,6 +3336,14 @@ darwin_zombie_record(struct task *t, int status)
 
 	if (ppid == 0) {		/* no Darwin parent -- nobody waits */
 		spin_unlock(&darwin_zombie_lock);
+		/*
+		 * So nobody learns how it ended either.  A signal is said
+		 * here, or a program that dies mid-run just stops talking.
+		 */
+		if ((status & 0x7F) != 0)
+			kprintf("darwin: '%s' (task %llu) died of signal %d "
+			    "with no parent to tell\n", t->t_name,
+			    (unsigned long long)pid, status & 0x7F);
 		return;
 	}
 

@@ -34,6 +34,22 @@
  *	8. A call through a null pointer: the child dies (SIGSEGV), and the
  *	   kernel's report of it must not read the code at rip 0 the plain
  *	   way -- page zero is unmapped for the kernel too.
+ *	9. More children than processors, each with its GS base on a block
+ *	   of its own, reading through it until told to stop: none may ever
+ *	   read another's, so the base is the thread's and the switch
+ *	   carries it.
+ *     10. fork carries the base: a grandchild reads through the block its
+ *	   parent pointed %gs at.
+ *     11. A base that is not a ring-3 address: the kernel sets zero, as
+ *	   XNU does, rather than load what would fault in ring 0.
+ *     12. WRGSBASE and WRFSBASE in ring 3, where the CPU has them: what a
+ *	   program writes survives interrupts, switches and a syscall.
+ *     13. SIDT in ring 3, where the CPU has UMIP: refused (SIGSEGV), so a
+ *	   program cannot learn where the kernel's tables are.
+ *
+ * Whether the kernel enabled XSAVE is asked of XGETBV in a child, not of
+ * CPUID's OSXSAVE bit, which is meant to mirror CR4 and under some
+ * hypervisors does not.
  *
  * Freestanding: prototypes declared here, entry at _entry (ld -e).
  */
@@ -50,6 +66,9 @@
 #define	SYS_sigaction	(0x2000000 + 46)
 #define	SYS_sigreturn	(0x2000000 + 184)
 
+/* Machine-dependent class 3: thread_fast_set_cthread_self(base). */
+#define	SYS_set_gsbase	(0x3000000 + 3)
+
 #define	RFLAGS_TF	0x100UL
 #define	SIGFRAME_MAGIC	0x5347465231ULL		/* "SGFR1" */
 #define	SIGFRAME_FULL	0x5347465232ULL		/* "SGFR2" */
@@ -57,6 +76,18 @@
 #define	GS_EXIT		42
 #define	AVX_SKIP	77
 #define	MXCSR_EXIT	0x4D
+
+/*
+ * A block to point a segment base at, shaped like the head of the real one
+ * (user/tsd.h) so that libSystem keeps working behind it: quad 0 the
+ * block's own address, quad 1 errno.  Quad 3 is the mark a child checks.
+ */
+#define	NBASE		6		/* more than there are processors */
+#define	BLK_QUADS	8
+#define	BLK_MARK	3		/* at %gs:24 */
+#define	MARK(i)		(0x6773626173650000ULL + (unsigned long long)(i))
+#define	BLK_FS		NBASE		/* the block WRFSBASE is tried on */
+#define	KERNEL_HALF	0xFFFF800000001000ULL
 
 /*
  * kern/darwin.h's struct darwin_sigframe_full: 24 quads, then the FPU
@@ -101,6 +132,11 @@ extern void	 _exit(int code);
 extern void	 exit(int code);
 
 static int	fails;
+static int	os_xsave;	/* the kernel has XSAVE on (probe_xsave) */
+
+static unsigned long long	blk[NBASE + 1][BLK_QUADS]
+				    __attribute__((aligned(64)));
+static volatile unsigned long long	abs_probe = 0x5A5AA5A5F00DULL;
 
 static volatile int		avx_signalled;
 static unsigned char		avx_in[16 * 32] __attribute__((aligned(32)));
@@ -258,7 +294,7 @@ child_avx(int ready)
 	unsigned int	i;
 	char		r;
 
-	if ((cpuid1_ecx() & (3u << 27)) != (3u << 27) ||
+	if (!os_xsave || (cpuid1_ecx() & (1u << 28)) == 0 ||
 	    (xcr0_read() & 6) != 6) {
 		(void)write(ready, "s", 1);
 		_exit(AVX_SKIP);
@@ -333,7 +369,7 @@ child_forged_full(unsigned long long fpu_len)
 	int		 xsave;
 
 	__asm __volatile("fxsave64 %0" : "=m" (fx_probe));
-	xsave = (cpuid1_ecx() & (1u << 27)) != 0;
+	xsave = os_xsave;
 	for (i = 0; i < sizeof(full_frame) / 8; i++)
 		full_frame[i] = 0;
 	full_frame[0]            = SIGFRAME_FULL;
@@ -371,6 +407,173 @@ child_null_call(void)
 	_exit(0);		/* not reached */
 }
 
+/* CPUID.7.0: EBX bit 0 is FSGSBASE, ECX bit 2 UMIP. */
+static void
+cpuid7(unsigned int *ebx, unsigned int *ecx)
+{
+	unsigned int	a, b, c, d;
+
+	__asm __volatile("cpuid"
+	    : "=a" (a), "=b" (b), "=c" (c), "=d" (d) : "0" (0), "2" (0));
+	b = c = 0;
+	if (a >= 7)
+		__asm __volatile("cpuid"
+		    : "=a" (a), "=b" (b), "=c" (c), "=d" (d)
+		    : "0" (7), "2" (0));
+	*ebx = b;
+	*ecx = c;
+}
+
+static void
+blk_init(int i)
+{
+
+	blk[i][0] = (unsigned long long)&blk[i][0];
+	blk[i][BLK_MARK] = MARK(i);
+}
+
+static void
+set_gsbase(unsigned long long base)
+{
+	long	rv;
+
+	__asm __volatile("syscall"
+	    : "=a" (rv)
+	    : "0" ((long)SYS_set_gsbase), "D" (base)
+	    : "rcx", "r11", "memory", "cc");
+	(void)rv;
+}
+
+static unsigned long long
+gs_mark(void)
+{
+	unsigned long long	v;
+
+	__asm __volatile("movq %%gs:24, %0" : "=r" (v));
+	return (v);
+}
+
+/* Its own base, then read through it until the parent says stop. */
+static void
+child_gs_own(int i, int ready)
+{
+
+	blk_init(i);
+	set_gsbase((unsigned long long)&blk[i][0]);
+	(void)write(ready, "r", 1);
+	(void)close(ready);		/* so a dead sibling cannot hang the parent */
+	for (;;)
+		if (gs_mark() != MARK(i))
+			_exit(1);
+}
+
+static void
+child_gs_fork(void)
+{
+	int	pid;
+	int	status;
+
+	blk_init(0);
+	set_gsbase((unsigned long long)&blk[0][0]);
+	pid = fork();
+	if (pid == 0)
+		_exit(gs_mark() == MARK(0) ? 0 : 1);
+	status = 1;
+	if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0)
+		_exit(2);
+	_exit(gs_mark() == MARK(0) ? 0 : 3);
+}
+
+/*
+ * With the base zero, %gs:x is x: the read below finds the variable at its
+ * own address.  A base the kernel had loaded as given would fault instead.
+ */
+static void
+child_gs_refused(void)
+{
+	unsigned long long	v;
+
+	blk_init(0);
+	set_gsbase((unsigned long long)&blk[0][0]);
+	set_gsbase(KERNEL_HALF);
+	__asm __volatile("movq %%gs:(%1), %0" : "=r" (v) : "r" (&abs_probe));
+	_exit(v == abs_probe ? 0 : 1);
+}
+
+/* The bases by instruction: written here, they must still be here later. */
+static void
+child_fsgsbase(void)
+{
+	volatile unsigned long	i;
+	unsigned long long	gs;
+	unsigned long long	fs;
+	unsigned long long	v;
+	long			rv;
+
+	blk_init(0);
+	blk_init(BLK_FS);
+	gs = (unsigned long long)&blk[0][0];
+	fs = (unsigned long long)&blk[BLK_FS][0];
+	__asm __volatile("wrgsbase %0" : : "r" (gs));
+	__asm __volatile("wrfsbase %0" : : "r" (fs));
+	for (i = 0; i < 20000000; i++)	/* interrupts and switches land here */
+		if (gs_mark() != MARK(0))
+			_exit(1);
+	__asm __volatile("syscall"
+	    : "=a" (rv)
+	    : "0" ((long)SYS_getpid)
+	    : "rcx", "r11", "memory", "cc");
+	(void)rv;
+	__asm __volatile("rdgsbase %0" : "=r" (v));
+	if (v != gs)
+		_exit(2);
+	__asm __volatile("rdfsbase %0" : "=r" (v));
+	if (v != fs)
+		_exit(3);
+	__asm __volatile("movq %%fs:24, %0" : "=r" (v));
+	_exit(v == MARK(BLK_FS) ? 0 : 4);
+}
+
+static void
+child_sidt(void)
+{
+	unsigned char	idtr[10];
+
+	__asm __volatile("sidt %0" : "=m" (idtr));
+	_exit(0);		/* reached only without UMIP */
+}
+
+/* XGETBV faults (#UD, so SIGILL) unless the kernel set CR4.OSXSAVE. */
+static int
+probe_xsave(void)
+{
+	int	pid;
+	int	status;
+
+	if ((cpuid1_ecx() & (1u << 26)) == 0)
+		return (0);
+	pid = fork();
+	if (pid == 0) {
+		(void)xcr0_read();
+		_exit(0);
+	}
+	status = 1;
+	return (pid > 0 && waitpid(pid, &status, 0) == pid && status == 0);
+}
+
+/* Exited with code 0, as opposed to any signal or any other code. */
+static void
+expect_clean(int pid, const char *what)
+{
+	int	status;
+
+	status = 1;
+	if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0)
+		fail(what, status);
+	else
+		pass(what);
+}
+
 static void
 expect(int pid, int sig, const char *what)
 {
@@ -388,12 +591,20 @@ int
 entry(void)
 {
 	struct timespec	ts;
+	unsigned int	ebx7;
+	unsigned int	ecx7;
 	char		c;
 	int		pfd[2];
+	int		pids[NBASE];
 	int		pid;
 	int		status;
+	int		started;
+	int		stopped;
+	int		st;
+	int		i;
 
 	printf("archprobe: bad returns to ring 3, each in a child\n");
+	os_xsave = probe_xsave();
 
 	pid = fork();
 	if (pid == 0)
@@ -487,6 +698,81 @@ entry(void)
 		child_null_call();
 	expect(pid, SIGSEGV, "a call through a null pointer killed the child "
 	    "(SIGSEGV), and the kernel reported it without reading page zero");
+
+	if (pipe(pfd) != 0) {
+		fail("pipe", 0);
+		exit(1);
+	}
+	for (i = 0; i < NBASE; i++) {
+		pids[i] = fork();
+		if (pids[i] == 0) {
+			(void)close(pfd[0]);
+			child_gs_own(i, pfd[1]);
+		}
+	}
+	(void)close(pfd[1]);		/* EOF once every child has reported */
+	started = 0;
+	while (started < NBASE && read(pfd[0], &c, 1) == 1)
+		started++;
+	(void)close(pfd[0]);
+	ts.tv_sec  = 0;
+	ts.tv_nsec = 300000000;
+	(void)nanosleep(&ts, (struct timespec *)0);
+	stopped = 0;
+	status = 0;
+	for (i = 0; i < NBASE; i++) {
+		if (pids[i] <= 0)
+			continue;
+		(void)kill(pids[i], SIGTERM);
+		st = 0;
+		if (waitpid(pids[i], &st, 0) == pids[i] && st == SIGTERM)
+			stopped++;
+		else
+			status = st;
+	}
+	if (started != NBASE || stopped != NBASE)
+		fail("a child reading through its own GS base saw another's, "
+		    "or died", status);
+	else
+		pass("six children, each with %gs on a block of its own, read "
+		    "through it for 300 ms on fewer processors than children; "
+		    "none ever read another's -- the base is the thread's");
+
+	pid = fork();
+	if (pid == 0)
+		child_gs_fork();
+	expect_clean(pid, "fork carried the GS base: a grandchild read through "
+	    "the block its parent had pointed %gs at");
+
+	pid = fork();
+	if (pid == 0)
+		child_gs_refused();
+	expect_clean(pid, "a GS base in the kernel's half was not loaded: the "
+	    "base became zero, as on XNU");
+
+	cpuid7(&ebx7, &ecx7);
+	if ((ebx7 & 1) == 0)
+		printf("archprobe: skip wrgsbase in ring 3 -- this CPU has no "
+		    "FSGSBASE\n");
+	else {
+		pid = fork();
+		if (pid == 0)
+			child_fsgsbase();
+		expect_clean(pid, "WRGSBASE and WRFSBASE in ring 3: both bases "
+		    "came through interrupts, switches and a syscall as the "
+		    "program wrote them");
+	}
+
+	if ((ecx7 & 4) == 0)
+		printf("archprobe: skip sidt in ring 3 -- this CPU has no "
+		    "UMIP\n");
+	else {
+		pid = fork();
+		if (pid == 0)
+			child_sidt();
+		expect(pid, SIGSEGV, "SIDT in ring 3 was refused (SIGSEGV): a "
+		    "program cannot read where the kernel's tables are");
+	}
 
 	if (fails != 0) {
 		printf("archprobe: %d check(s) FAILED\n", fails);

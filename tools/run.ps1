@@ -26,6 +26,11 @@ param(
     [string] $LogFile      = 'D:\style9\os\serial.log',
     [string] $Qemu         = 'C:\Program Files\qemu\qemu-system-x86_64.exe',
     [string] $Cpu          = 'Nehalem',  # measured: gls needs SSE4.2 (pcmpgtq), nothing needs AVX -- see QEMU_CPU in the Makefile
+    # Empty is QEMU's own choice, its emulator (TCG).  'whpx' runs the guest on
+    # the host's processor: four CPUs truly in parallel, and features TCG does
+    # not model -- PCID and INVPCID above all.  Under whpx name a model that
+    # has them, e.g. -Cpu Skylake-Client-v1; 'host' and 'max' do not boot.
+    [string] $Accel        = '',
     # Four processors because a machine with one has no MADT worth reading and
     # no application processor to start.  The kernel brings up as many as it
     # can and reports the ones it did not, so a guest with more vCPUs than the
@@ -73,6 +78,9 @@ $qemuArgs = @(
     '-no-reboot',
     '-serial',  "file:$logFwd"
 )
+if ($Accel -ne '') {
+    $qemuArgs += @('-accel', $Accel)
+}
 if (-not $NoDisk -and (Test-Path $Disk)) {
     # format=raw is stated rather than left to QEMU's probing, and the reason
     # is specific: when QEMU guesses the format it protects block 0 against
