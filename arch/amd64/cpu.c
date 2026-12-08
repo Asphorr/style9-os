@@ -15,6 +15,7 @@
 #include "msr.h"
 #include "panic.h"
 #include "pcb.h"
+#include "pmap.h"
 #include "sched.h"
 #include "smap.h"
 #include "specialreg.h"
@@ -68,6 +69,8 @@ cpu_bsp_init(void)
  *			   switch (and no OSXSAVE or XCR0: on the first XSAVE).
  *	no CR4.PGE	-- the kernel's entries are flushed at every CR3
  *			   load there: correct, only slower.
+ *	no CR4.PCIDE	-- #GP on the first CR3 load that asks to keep the
+ *			   TLB (bit 63), where the boot CPU uses PCIDs.
  *	no CR4.FSGSBASE	-- #UD on the first switch away from a ring-3
  *			   thread (RDFSBASE), where the boot CPU has it on.
  *	no CR4.SMAP	-- kernel dereferences of user pointers do not fault,
@@ -80,10 +83,11 @@ cpu_bsp_init(void)
  * aptramp.S, in the write that turns paging on.
  *
  * The boot CPU does not call this: it gets CR0.WP from boot.S and the rest
- * from kmain.  fpu_init, syscall_init, pcb_init and trap_init call the same
- * per-CPU halves used here, so each fact has one copy; smap_enable_runtime
- * and smep_enable set their CR4 bits on the boot CPU, and smap_init_cpu
- * copies each one only where the kernel turned it on.
+ * from kmain.  pmap_bootstrap, fpu_init, syscall_init, pcb_init and
+ * trap_init call the same per-CPU halves used here, so each fact has one
+ * copy; smap_enable_runtime and smep_enable set their CR4 bits on the boot
+ * CPU, and smap_init_cpu copies each one only where the kernel turned it
+ * on.
  */
 void
 cpu_state_init(void)
@@ -95,13 +99,7 @@ cpu_state_init(void)
 	 */
 	load_cr0(rcr0() | CR0_WP);
 
-	/*
-	 * Global pages, as on the boot CPU (pmap_bootstrap): the kernel's
-	 * entries then survive the CR3 load of every switch between tasks.
-	 */
-	if (cpu_has(CPUFEAT_PGE))
-		load_cr4(rcr4() | CR4_PGE);
-
+	pmap_init_cpu();
 	fpu_init_cpu();
 	smap_init_cpu();
 	syscall_init_cpu();

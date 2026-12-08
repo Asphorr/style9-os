@@ -43,6 +43,7 @@
  *
  * Kernel mappings are global (PTE.G with CR4.PGE): a CR3 reload keeps
  * them, so changing one takes an invalidation on every CPU, which pmap does.
+ * A task's are kept across reloads too where the CPU has PCIDs.
  */
 
 #define	VM_PROT_READ		0x01	/* implicit on present mappings */
@@ -64,6 +65,13 @@ extern struct pmap	*kernel_pmap;
  */
 void		pmap_bootstrap(void);
 
+/*
+ * The calling CPU's paging switches as the boot CPU chose them: CR4.PGE,
+ * and CR4.PCIDE where PCIDs are in use.  For an AP; pmap_bootstrap does the
+ * boot CPU's.
+ */
+void		pmap_init_cpu(void);
+
 /* Per-pmap operations. */
 struct pmap	*pmap_create(void);
 void		 pmap_destroy(struct pmap *);
@@ -76,7 +84,8 @@ uint64_t	 pmap_extract(struct pmap *, uint64_t va);
  * Load `pm' into CR3, unless it is already there, and move this CPU from
  * the outgoing pmap's active set to `pm's.  Interrupts off (the scheduler
  * calls it under sched_lock).  The caller's stack must be mapped in both
- * trees, which every kernel stack is.
+ * trees, which every kernel stack is.  With PCIDs the TLB entries this CPU
+ * holds for `pm' survive the load, unless `pm' has changed since.
  */
 void		 pmap_activate(struct pmap *);
 
@@ -207,6 +216,13 @@ void		pmap_tlb_selftest(void);
  * writes, data, heap and stack execution, and guard pages must all fault.
  */
 void		pmap_protect_selftest(void);
+
+/*
+ * PCIDs, on this CPU: two address spaces with different pages at one
+ * address, switched between with and without a change in the meantime.
+ * Says so and returns where PCIDs are not in use.
+ */
+void		pmap_pcid_selftest(void);
 
 /*
  * Physical address of the kernel's PML4 (the CR3 value), which mp.c hands

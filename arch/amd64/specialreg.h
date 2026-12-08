@@ -50,13 +50,21 @@
 #define	CR4_LA57		SR_BIT(12)
 #define	CR4_VMXE		SR_BIT(13)
 #define	CR4_SMXE		SR_BIT(14)
-#define	CR4_FSGSBASE		SR_BIT(16)
-#define	CR4_PCIDE		SR_BIT(17)
+#define	CR4_FSGSBASE		SR_BIT(16)	/* RD/WRFSBASE, RD/WRGSBASE  */
+#define	CR4_PCIDE		SR_BIT(17)	/* CR3 carries a PCID        */
 #define	CR4_OSXSAVE		SR_BIT(18)	/* XSAVE, XGETBV, XCR0       */
 #define	CR4_SMEP		SR_BIT(20)
 #define	CR4_SMAP		SR_BIT(21)
 #define	CR4_PKE			SR_BIT(22)
 #define	CR4_CET			SR_BIT(23)
+
+/*
+ * CR3 with CR4.PCIDE set: the low twelve bits name the address space the
+ * TLB entries made from now on belong to, and bit 63 of the value written
+ * keeps the ones that name already has.
+ */
+#define	CR3_PCID_MASK		0xFFF
+#define	CR3_NOFLUSH		SR_BIT(63)
 
 /* IA32_EFER (MSR_EFER) */
 #define	EFER_SCE		SR_BIT(0)	/* SYSCALL/SYSRET            */

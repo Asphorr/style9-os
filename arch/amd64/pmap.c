@@ -74,11 +74,17 @@
  * the live CR3; user pmaps come from pmap_create, which says what they
  * share with it.
  *
- * pm_active is the set of CPUs with this pmap in CR3 -- who can hold its
- * translations, since without PCIDs a CR3 load drops a task's (non-global)
- * entries.  The kernel pmap's is not kept: its mappings are global and
- * every online CPU holds them.
+ * pm_active is the set of CPUs with this pmap in CR3: the ones a change to
+ * it is told to.  The kernel pmap's is not kept: its mappings are global
+ * and every online CPU holds them.  pm_pcid is what each CPU last called
+ * this pmap, for the CPUs that are not in the set (see PCIDs below).
  */
+struct pmap_pcid {
+	uint32_t	 pc_pcid;		/* (o) the name that CPU gave */
+	uint32_t	 pc_gen;		/* (a) and when; 0: none good */
+};
+/* (o): written and read by the CPU the slot belongs to. */
+
 struct pmap {
 	struct spinlock	 pm_lock;
 	uint64_t	*pm_pml4;		/* (c) PML4 VA       */
@@ -87,6 +93,7 @@ struct pmap {
 	uint64_t	 pm_intermediates;	/* (p) intermediate tables   */
 	bool		 pm_is_kernel;		/* (c) skip teardown        */
 	cpuset_t	 pm_active;		/* (a) CPUs with it loaded  */
+	struct pmap_pcid pm_pcid[MAXCPU];
 };
 
 static struct pmap	 kernel_pmap_store = {
@@ -151,6 +158,37 @@ static uint64_t		 tlb_local;	/* (a) told nobody: no one else had it */
 static uint64_t		 tlb_by_ipi;	/* (a) answered by the interrupt    */
 static uint64_t		 tlb_by_poll;	/* (a) answered from a spin loop    */
 
+/*
+ * PCIDs.  Without them a CR3 load drops every translation that is not
+ * global, so a task that is switched away from and back to finds its TLB
+ * empty each time, a kernel thread in between included.  With CR4.PCIDE the
+ * TLB tags each entry with the twelve-bit name in CR3's low bits, and a
+ * load can keep what the incoming name already has.
+ *
+ * Names are per CPU.  Each CPU hands out 1..4095 in order -- 0 is the
+ * kernel pmap's, which has only global entries -- and a pmap remembers, per
+ * CPU, the name it got there and in which generation (pm_pcid).  A CPU out
+ * of names starts again at 1 in a new generation, which voids every name it
+ * gave before.  A name is loaded flushing the first time, so whatever its
+ * last holder left under it goes then; nothing is ever flushed for a pmap
+ * that is destroyed.
+ *
+ * Keeping entries is safe because they are forgotten in time.  A change to
+ * a pmap is told to the CPUs that have it loaded (the shootdown above).  A
+ * CPU that has it cached under a name but not loaded is not told: its
+ * generation for that pmap is zeroed instead (pcid_forget), no generation
+ * being zero, and its next activation takes a fresh name.  The order is the
+ * active set's: the changer zeroes, fences, and reads the set; an
+ * activating CPU joins the set and then reads its generation.  One of the
+ * two sees the other.
+ */
+#define	PMAP_USE_PCID		1	/* 0: as on a CPU without them */
+#define	PMAP_PCID_KERNEL	0
+#define	PMAP_PCID_FIRST		1
+#define	PMAP_PCID_LAST		4095
+
+static bool		 pcid_on;	/* (c) after pmap_bootstrap         */
+
 /* Device window (pmap.h): a bump allocator; mappings are never undone. */
 static struct spinlock	 dev_lock = SPINLOCK_INIT("pmap-dev");
 static uint64_t		 dev_next = PMAP_DEV_BASE;	/* (dev_lock)  */
@@ -170,6 +208,8 @@ static unsigned int	kimage_guards;		/* (c) */
 static bool		kimage_protected;	/* (c) */
 
 static uint64_t	*table_va(uint64_t pte);
+static uint64_t	 pmap_cr3(struct pmap *pm, struct cpu *cp);
+static void	 pcid_forget(struct pmap *pm, const struct cpu *me);
 static bool	 pmap_tlb_apply(void);
 static void	 tlb_flush_local(const uint64_t *va, unsigned int n, bool all,
 		    bool global);
@@ -227,8 +267,11 @@ pmap_bootstrap(void)
 	    (uint64_t *)pmm_kva_from_pa(kernel_pmap->pm_pml4_pa);
 	kernel_pmap->pm_intermediates = 0;
 	kernel_pmap->pm_leafs         = 0;
-	for (i = 0; i < MAXCPU; i++)
-		cpus[i].cp_pmap = kernel_pmap;
+	for (i = 0; i < MAXCPU; i++) {
+		cpus[i].cp_pmap      = kernel_pmap;
+		cpus[i].cp_pcid_gen  = 1;
+		cpus[i].cp_pcid_next = PMAP_PCID_FIRST;
+	}
 
 	/*
 	 * boot.S sets CR0.WP.  With it clear, read-only binds ring 3 only and
@@ -251,11 +294,45 @@ pmap_bootstrap(void)
 		panic("pmap_bootstrap: no page for the kernel stacks");
 
 	pmap_protect_kernel();
+
+	/*
+	 * PCID 0 with nothing kept is right only for a pmap whose every entry
+	 * is global, so no PGE, no PCIDs.
+	 */
+	pcid_on = PMAP_USE_PCID && cpu_has(CPUFEAT_PCID) &&
+	    cpu_has(CPUFEAT_PGE);
+	pmap_init_cpu();
 	pmap_tlb_init();
 
 	kprintf("pmap: kernel CR3 = 0x%llx (PML4 at %p), CR0.WP on\n",
 	    (unsigned long long)kernel_pmap->pm_pml4_pa,
 	    (void *)kernel_pmap->pm_pml4);
+	if (pcid_on)
+		kprintf("pmap: pcid on -- a task keeps its TLB entries across "
+		    "a switch, %u names a cpu\n", (unsigned int)PMAP_PCID_LAST);
+	else
+		kprintf("pmap: no pcid%s -- a switch between tasks empties "
+		    "the TLB\n", cpu_has(CPUFEAT_PCID) ? " in use" :
+		    " on this CPU");
+}
+
+/*
+ * After the image is protected and the stale entries are gone (the CR3
+ * reload that ends pmap_protect_kernel), or, on an AP, from the kernel
+ * pmap as the trampoline loaded it: CR4.PCIDE may be set only while CR3's
+ * low twelve bits are zero.
+ */
+void
+pmap_init_cpu(void)
+{
+	uint64_t	cr4;
+
+	cr4 = rcr4();
+	if (cpu_has(CPUFEAT_PGE))
+		cr4 |= CR4_PGE;
+	if (pcid_on)
+		cr4 |= CR4_PCIDE;
+	load_cr4(cr4);
 }
 
 /*
@@ -337,6 +414,10 @@ pmap_create(void)
 	pm->pm_intermediates = 1;	/* the PDPT we just allocated */
 	pm->pm_is_kernel     = false;
 	cpuset_zero(&pm->pm_active);
+	for (i = 0; i < MAXCPU; i++) {
+		pm->pm_pcid[i].pc_pcid = 0;
+		pm->pm_pcid[i].pc_gen  = 0;
+	}
 	return (pm);
 }
 
@@ -468,6 +549,60 @@ pmap_extract(struct pmap *pm, uint64_t va)
 }
 
 /*
+ * What CR3 takes to load `pm' here: its PML4 and, with PCIDs, its name on
+ * this CPU and whether to keep that name's entries.  `pm' is already in its
+ * active set, which is what lets the generation read below be trusted.
+ */
+static uint64_t
+pmap_cr3(struct pmap *pm, struct cpu *cp)
+{
+	struct pmap_pcid	*pc;
+
+	if (!pcid_on)
+		return (pm->pm_pml4_pa);
+	if (pm->pm_is_kernel)
+		return (pm->pm_pml4_pa | PMAP_PCID_KERNEL | CR3_NOFLUSH);
+
+	pc = &pm->pm_pcid[cp->cp_id];
+	if (__atomic_load_n(&pc->pc_gen, __ATOMIC_ACQUIRE) == cp->cp_pcid_gen) {
+		cp->cp_pcid_kept++;
+		return (pm->pm_pml4_pa | pc->pc_pcid | CR3_NOFLUSH);
+	}
+
+	if (cp->cp_pcid_next > PMAP_PCID_LAST) {
+		cp->cp_pcid_gen++;
+		cp->cp_pcid_next = PMAP_PCID_FIRST;
+	}
+	pc->pc_pcid = cp->cp_pcid_next++;
+	__atomic_store_n(&pc->pc_gen, cp->cp_pcid_gen, __ATOMIC_RELEASE);
+	cp->cp_pcid_fresh++;
+	return (pm->pm_pml4_pa | pc->pc_pcid);
+}
+
+/*
+ * `pm' changed.  Every CPU that may hold some of it under a name without
+ * having it loaded must not return to that name; a CPU with it loaded is
+ * told by the shootdown, and loses its name too, which costs it one flush
+ * the next time and spares telling the two kinds apart.  This CPU keeps its
+ * own where it has `pm' loaded and has just flushed.
+ *
+ * Before the fence in tlb_invalidate; see PCIDs above.
+ */
+static void
+pcid_forget(struct pmap *pm, const struct cpu *me)
+{
+	unsigned int	present;
+	unsigned int	i;
+
+	present = cpu_present_count();
+	for (i = 0; i < present; i++) {
+		if (&cpus[i] == me && me->cp_pmap == pm)
+			continue;
+		__atomic_store_n(&pm->pm_pcid[i].pc_gen, 0, __ATOMIC_RELAXED);
+	}
+}
+
+/*
  * The set before the load, the load before the clear.  Set first: a
  * shootdown that reads the set without this CPU wrote its tables before
  * the read, so before the CR3 load below, which then walks them.  Clear
@@ -493,7 +628,7 @@ pmap_activate(struct pmap *pm)
 
 	if (!pm->pm_is_kernel)
 		cpuset_atomic_set(&pm->pm_active, me);
-	load_cr3(pm->pm_pml4_pa);
+	load_cr3(pmap_cr3(pm, cp));
 	cp->cp_pmap = pm;
 	if (!old->pm_is_kernel)
 		cpuset_atomic_clr(&old->pm_active, me);
@@ -715,7 +850,7 @@ direct_pte(uint64_t va, bool split)
  * from outside the text, is made executable by mp.c while it is needed.
  *
  * Boot CPU only, before any AP: the flush is a CR3 reload, and CR4.PGE goes
- * on after it so that no stale global entry survives.
+ * on after it (pmap_init_cpu) so that no stale global entry survives.
  */
 static void
 pmap_protect_kernel(void)
@@ -784,8 +919,6 @@ pmap_protect_kernel(void)
 	}
 
 	load_cr3(rcr3());
-	if (cpu_has(CPUFEAT_PGE))
-		load_cr4(rcr4() | CR4_PGE);
 	kimage_protected = true;
 
 	kprintf("pmap: kernel image text 0x%llx-0x%llx r-x, rodata -0x%llx "
@@ -1064,10 +1197,12 @@ tlb_invalidate(struct pmap *pm, const uint64_t *va, unsigned int n,
 	me = curcpu();
 	if (global || me->cp_pmap == pm)
 		tlb_flush_local(va, n, all, global);
+	if (!global && pcid_on)
+		pcid_forget(pm, me);
 
 	/*
-	 * The page tables were written above; who is online and who has the
-	 * pmap loaded is read below.
+	 * The page tables were written above, and the names taken away; who
+	 * is online and who has the pmap loaded is read below.
 	 */
 	__atomic_thread_fence(__ATOMIC_SEQ_CST);
 	if (cpu_online_count() < 2) {
@@ -1480,10 +1615,132 @@ pmap_protect_selftest(void)
 		    nguard);
 }
 
+#define	PCID_TEST_VA		0x40000000ULL	/* the user half */
+#define	PCID_TEST_WORD(i)	(0x1111111111111111ULL * ((uint64_t)(i) + 1))
+
+/* The first word at PCID_TEST_VA under whatever pmap is loaded. */
+static uint64_t
+pcid_test_read(void)
+{
+
+	return (*(volatile uint64_t *)(uintptr_t)PCID_TEST_VA);
+}
+
+/*
+ * Two address spaces map one address to two pages and this CPU goes back
+ * and forth.  Each must read its own page, also when it returns under the
+ * name it kept; a page swapped under the one that is not loaded must be
+ * seen on return, which is the stale entry a kept name would serve; and the
+ * names must survive running out.
+ */
+void
+pmap_pcid_selftest(void)
+{
+	struct cpu	*cp;
+	struct pmap	*home;
+	struct pmap	*pm[2];
+	uint64_t	 pa[3];
+	uint64_t	 seen[6];
+	uint64_t	 fresh0;
+	uint32_t	 gen0;
+	unsigned int	 i;
+	bool		 kept;
+	bool		 wrapped;
+	bool		 ok;
+	bool		 s;
+
+	if (!pcid_on) {
+		kprintf("pmap-pcid: not in use here -- nothing to test\n");
+		return;
+	}
+
+	pm[0] = pmap_create();
+	pm[1] = pmap_create();
+	ok = pm[0] != NULL && pm[1] != NULL;
+	for (i = 0; i < 3; i++) {
+		pa[i] = pmm_alloc_page();
+		if (pa[i] == PA_INVALID)
+			ok = false;
+		else
+			*(uint64_t *)pmm_kva_from_pa(pa[i]) = PCID_TEST_WORD(i);
+	}
+	ok = ok && pmap_enter(pm[0], PCID_TEST_VA, pa[0], VM_PROT_READ) &&
+	    pmap_enter(pm[1], PCID_TEST_VA, pa[1], VM_PROT_READ);
+	if (!ok) {
+		kprintf("pmap-pcid: FAIL could not set the test up\n");
+		goto out;
+	}
+
+	s    = intr_save_disable();
+	cp   = curcpu();
+	home = cp->cp_pmap;
+
+	pmap_activate(pm[0]);
+	seen[0] = pcid_test_read();		/* page 0 */
+	pmap_activate(pm[1]);
+	seen[1] = pcid_test_read();		/* page 1, not 0's entry */
+	fresh0 = cp->cp_pcid_fresh;
+	pmap_activate(pm[0]);
+	seen[2] = pcid_test_read();		/* page 0, by the name kept */
+	kept = cp->cp_pcid_fresh == fresh0;
+
+	/* Swap pm[0]'s page while it is cached here but not loaded. */
+	pmap_activate(pm[1]);
+	ok = pmap_enter(pm[0], PCID_TEST_VA, pa[2], VM_PROT_READ);
+	pmap_activate(pm[0]);
+	seen[3] = pcid_test_read();		/* page 2, not a stale 0 */
+
+	/* Void pm[1]'s name the same way, then leave this CPU none to give. */
+	ok = ok && pmap_enter(pm[1], PCID_TEST_VA, pa[1], VM_PROT_READ);
+	gen0 = cp->cp_pcid_gen;
+	cp->cp_pcid_next = PMAP_PCID_LAST + 1;
+	pmap_activate(pm[1]);
+	seen[4] = pcid_test_read();		/* page 1, a new generation */
+	wrapped = cp->cp_pcid_gen == gen0 + 1;
+	pmap_activate(pm[0]);
+	seen[5] = pcid_test_read();		/* page 2: its old name is void */
+
+	pmap_activate(home);
+	intr_restore(s);
+
+	if (!ok || seen[0] != PCID_TEST_WORD(0) ||
+	    seen[1] != PCID_TEST_WORD(1) || seen[2] != PCID_TEST_WORD(0) ||
+	    seen[3] != PCID_TEST_WORD(2) || seen[4] != PCID_TEST_WORD(1) ||
+	    seen[5] != PCID_TEST_WORD(2))
+		kprintf("pmap-pcid: FAIL an address space read another's page, "
+		    "or its own stale one: 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx "
+		    "0x%llx\n", (unsigned long long)seen[0],
+		    (unsigned long long)seen[1], (unsigned long long)seen[2],
+		    (unsigned long long)seen[3], (unsigned long long)seen[4],
+		    (unsigned long long)seen[5]);
+	else if (!kept || !wrapped)
+		kprintf("pmap-pcid: FAIL the pages were right but %s\n",
+		    !kept ? "a return to a cached pmap took a fresh name" :
+		    "running out of names started no generation");
+	else
+		kprintf("pmap-pcid: PASS two address spaces each read their own "
+		    "page at one address; a return kept its name and its TLB; a "
+		    "page swapped under the one not loaded was seen on return; "
+		    "and out of names, a new generation voided the old ones\n");
+
+out:
+	for (i = 0; i < 2; i++) {
+		if (pm[i] == NULL)
+			continue;
+		(void)pmap_remove(pm[i], PCID_TEST_VA);
+		pmap_destroy(pm[i]);
+	}
+	for (i = 0; i < 3; i++)
+		if (pa[i] != PA_INVALID)
+			pmm_free_page(pa[i]);
+}
+
 void
 pmap_stats(void)
 {
 	uint64_t	leafs, inters;
+	uint64_t	kept, fresh;
+	unsigned int	i;
 
 	spin_lock(&kernel_pmap->pm_lock);
 	leafs  = kernel_pmap->pm_leafs;
@@ -1517,6 +1774,19 @@ pmap_stats(void)
 	    (unsigned long long)__atomic_load_n(&tlb_by_ipi, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&tlb_by_poll,
 	    __ATOMIC_RELAXED));
+
+	if (!pcid_on)
+		return;
+	/* Unlocked: each count is one word its CPU is writing. */
+	kept  = 0;
+	fresh = 0;
+	for (i = 0; i < cpu_present_count(); i++) {
+		kept  += cpus[i].cp_pcid_kept;
+		fresh += cpus[i].cp_pcid_fresh;
+	}
+	kprintf("pmap: pcid -- %llu switch(es) to a task kept its TLB entries, "
+	    "%llu started it clean\n", (unsigned long long)kept,
+	    (unsigned long long)fresh);
 }
 
 /* ---- internals ---------------------------------------------------------- */

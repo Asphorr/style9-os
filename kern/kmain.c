@@ -202,6 +202,7 @@ kmain(uint32_t mb_magic, uint32_t mb_info)
 	 * APs still parked: its two threads must share one register file.
 	 */
 	pmap_protect_selftest();
+	pmap_pcid_selftest();
 	fpu_selftest();
 
 	kmain_memory_smoke();

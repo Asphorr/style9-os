@@ -105,6 +105,17 @@ struct cpu {
 	struct pmap		*cp_pmap;		/* (i)              */
 
 	/*
+	 * PCIDs are handed out per CPU (pmap.c): the next unused one, and a
+	 * generation that moves on when they run out, voiding every one given
+	 * before.  Then where the switches to a task's pmap went: its TLB
+	 * entries kept, or a clean start.
+	 */
+	uint32_t		 cp_pcid_next;		/* (i)              */
+	uint32_t		 cp_pcid_gen;		/* (i)              */
+	uint64_t		 cp_pcid_kept;		/* (i)              */
+	uint64_t		 cp_pcid_fresh;		/* (i)              */
+
+	/*
 	 * Ring 3's FS and GS bases as this CPU's registers hold them, and how
 	 * often a switch had to write one (pcb.c).
 	 */
@@ -213,9 +224,10 @@ void		cpu_bsp_init(void);
 
 /*
  * The per-CPU control registers and MSRs this kernel depends on: CR0.WP,
- * the FPU's CR0/CR4 bits, CR4.SMAP, the four SYSCALL MSRs and ring 3's
- * segment bases.  For an AP, which inherits none of the boot CPU's; each
- * missing one fails silently and elsewhere (symptoms in cpu.c).
+ * paging's and the FPU's CR4 bits, CR4.SMAP, the four SYSCALL MSRs and
+ * ring 3's segment bases.  For an AP, which inherits none of the boot
+ * CPU's; each missing one fails silently and elsewhere (symptoms in
+ * cpu.c).
  */
 void		cpu_state_init(void);
 
