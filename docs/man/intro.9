@@ -33,6 +33,9 @@ PVH note + Multiboot 2 header in
 .Pa arch/amd64/boot.S ;
 identity-maps the low 1 GiB with 2 MiB huge pages and trampolines into
 long mode.
+.Fn pmap_bootstrap
+then narrows that map: kernel text r-x, rodata r--, the rest rw- and
+no-execute, page zero unmapped, kernel entries global.
 .It Sy cpu
 One pass over CPUID at boot into a feature table, checked against what
 the kernel needs and, on each application processor, against the boot
@@ -51,9 +54,14 @@ timer, each named and counted.
 .Xr kmem 9
 .Pq power-of-two slabs with 0xFE red zones + 0xDE freelist poison ,
 .Xr pmap 9
-.Pq per-task page tables ,
+.Pq per-task page tables; a shootdown reaches only the CPUs with the pmap loaded, a range in one request ,
 .Xr vm_allocate 9
 .Pq user-VA ranges .
+Kernel stacks sit over unmapped guard space; an overflow is reported by
+the #DF, by stack.
+.It Sy fpu
+XSAVE with x87, SSE and AVX where the CPU has it, FXSAVE where not; a
+per-thread area of the size CPUID gives.
 .It Sy scheduling
 Cooperative + preemptive round-robin with PIT @ 100 Hz; idle thread
 reaps zombies; timed-waiter list backs

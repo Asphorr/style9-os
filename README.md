@@ -61,7 +61,9 @@ so a flat `fs/` had stopped saying which files belonged to what.
 | clock | `kern/tsc.c`, `clock.c` | rdtsc + PIT-anchored calibration, `uptime_ms`, busy-sleep |
 | memory map | `kern/memmap.c` | parses MB1 / MB2 / PVH boot info into one sorted table |
 | pmm | `vm/pmm.c` | bitmap page allocator, first-fit, capped at boot identity-map |
-| pmap | `arch/amd64/pmap.c` | per-task 4-level page tables (kernel half shared, user half private); `pmap_kenter / kremove / kextract` for kernel mappings, `pmap_enter / remove / extract` for per-task user mappings |
+| pmap | `arch/amd64/pmap.c`, `cpuset.h` | per-task 4-level page tables (kernel half shared, user half private); `pmap_kenter / kremove / kextract` for kernel mappings, `pmap_enter / remove / extract` for per-task user mappings.  A TLB shootdown goes only to the CPUs that have the pmap in CR3 (a set kept by `pmap_activate`), so a task on one CPU costs no message; `pmap_batch_*` and `pmap_remove_range` send one request for a range and free its frames after it.  The kernel's own map is narrowed at boot: text r-x, rodata r--, data and everything else rw- and no-execute, page zero unmapped (NULL faults), kernel entries global |
+| kstack | `arch/amd64/kstack.c` | kernel stacks in a slot of their own, the stack at the top of 64 KiB and the rest unmapped; static stacks (boot, IST) keep a guard page in .bss.  An overflow lands in a hole, and the #DF says whose stack it was |
+| fpu | `arch/amd64/fpu.c`, `switch.S` | XSAVE with x87, SSE, AVX (and AVX-512 when whole) where the CPU has it, FXSAVE where not; a per-thread area of the size CPUID gives, the clean state written rather than captured.  fork carries the parent's registers, execve starts clean, and a sigreturn frame's FPU file is made safe to restore before it is |
 | vm map | `vm/vm.c` | per-task `vm_map` records anon user-VA ranges; `vm_map_find_space` picks free holes, `vm_map_release_anon` walks `VME_F_ANON` entries at task teardown and `pmm_free_page`s each leaf before `pmap_destroy` rips the page-table tree |
 | kmem | `kern/kmem.c` | power-of-two bucketed allocator with `0xFE` red zones around each chunk and `0xDE` freelist poison; tripwires catch heap UAF + OOB writes |
 | ddb | `kern/ddb.c`, `kprintf.c` | in-kernel debugger.  `ps`, `s task / thread / sched / ports / vm / mem / locks` introspection on whatever the kernel was doing when it dropped |
@@ -78,7 +80,7 @@ so a flat `fs/` had stopped saying which files belonged to what.
 | kernel services | `mach/services.c` | `svc/clock` (uptime), `svc/stats` (pmm/kmem/task counts), `svc/tasks` (task list), `svc/echool` (OOL round-trip oracle).  Each is a `PORT_SPECIAL_SERVICE` port with a synchronous dispatcher, registered under its string name in the bootstrap port |
 | klog | `mach/klog.c` | structured ring + `klog` Mach service; same machinery as the regular services |
 | tasks | `kern/task.c` | resource container, owns one `port_space`, one `pmap`, one `vm_map`.  `task_deref` cascades: `port_space_destroy` → `vm_map_release_anon` (frees user-VA leaves) → `pmap_destroy` (frees page-table tree) → `vm_map_destroy` |
-| threads | `kern/thread.c`, `arch/amd64/switch.S` | callee-saved context switch, kstack-backed, per-thread `syscall_kernel_rsp` for SYSCALL entry |
+| threads | `kern/thread.c`, `arch/amd64/switch.S` | callee-saved context switch with the FPU file, a guarded kstack each, per-thread `syscall_kernel_rsp` for SYSCALL entry |
 | sched | `kern/sched.c` | cooperative + preemptive round-robin, idle thread reaps zombies, timed-waiter list for `mach_msg_recv_timed` and `task_is_alive` polling |
 | dev/NAME | `dev/dev_subsystem.c` | generic driver protocol -- each driver registers a control port under `dev/<short>`; ops `DEV_OP_INFO` (kind + flags) and `DEV_OP_OPEN_STREAM` (returns a stream port via MOVE_RECEIVE).  Ring-3 client wrapper is `dev_open_stream(name)` in libstyle9 |
 | kbd drv | `dev/kbd_drv.c` | bridges the PS/2 IRQ ring to a stream port; sh.elf opens `dev/kbd` and recv's keypresses one at a time |
@@ -1321,6 +1323,77 @@ processors are parked, since nothing there ever spins for a lock. That second
 number staying zero for ever would mean the deadlock argument above is a story
 about something that never happens, so it is printed rather than asserted.
 
+## ...and only to the processors that have the pmap
+
+That count was taken with the other processors parked. Released, they made it
+the busiest interrupt in the machine: every invalidation went to every other
+processor, whoever had the pmap loaded, one page per round trip, and a boot
+through the demos sent **214,469 of them, 2,647 a second** -- nearly all for
+tasks on one CPU unmapping their own pages, each waiting on three answers
+nobody needed.
+
+A pmap now keeps the set of CPUs with it in CR3. `pmap_activate` adds the CPU
+before it loads CR3 and takes it out after; a shootdown reads the set after
+writing the page tables, a full fence between, so a CPU the read misses loads
+CR3 later and walks the new tables. Kernel mappings, global from this rung on,
+still go to everyone. A range goes as one request: `pmap_batch_*` collect up
+to 32 pages, or "everything" past that, and free the frames only once the
+invalidation is done. Kernel stacks, which a thread's exit unmaps, go sixteen
+at a time.
+
+The same boot now sends **42 messages after its selftests, in 14 requests**,
+and makes 21,595 changes no other CPU had to hear of. `tlb-target` changes a
+task's pmap that no CPU has loaded and demands that nothing is sent;
+`tlb-range` demands one request for a range, naming each page, and one that
+flushes everything for a range too long to name.
+
+## The kernel cannot write its own text
+
+boot.S maps the first GiB in 2 MiB pages, writable and executable, page zero
+included, and the kernel ran on that map for good. A NULL dereference read or
+wrote physical memory at zero without a fault, a stray store could rewrite the
+kernel's code, the heap and every stack could be executed, and a kernel stack,
+carved out of the heap, ran off its end into a neighbour.
+
+`pmap_bootstrap` narrows it before anything else is up: the pages under the
+image split to 4 KiB, **text r-x, rodata r--, data and bss rw- and
+no-execute**, page zero and the guard pages under the static stacks unmapped,
+the rest of the GiB rw- and no-execute, all of it global. The AP trampoline,
+the one page of code outside the text, is r-x only while processors walk it,
+and its parameter block moved to the next page so it is never writable and
+executable at once. The embedded programs were in `.rodata` with objcopy's
+writable flag; they say read-only now too.
+
+Thread stacks come from slots of their own, 64 KiB each with the stack at the
+top and the rest unmapped. An overflow is a #PF with nowhere to push, so the
+#DF takes it on its own stack and names the stack from CR2. A variant kernel
+that recurses in a thread at boot reports **"232 bytes under the kernel stack
+of thread 5 (slot 4) ... the stack overflowed"** where this kernel used to
+corrupt whatever kmalloc had put there. `kernel-wx` touches all of it at boot
+through `trap_probe`, which catches the fault a selftest expects: page zero,
+text and rodata writes, a call into data, a stack and the heap, the guards.
+
+## AVX, saved
+
+The FPU switch was FXSAVE: x87 and SSE. CR4.OSXSAVE was never set, so an AVX
+instruction in ring 3 raised #UD -- and had it been set, the upper halves of
+the YMM registers would have passed from thread to thread at every switch. It
+is XSAVE now, with x87, SSE and AVX, and AVX-512 when all three of its parts
+are there, wherever the CPU has XSAVE; each thread's area is the size CPUID
+gives, **832 bytes under `-cpu max`**. The clean state is written, not
+captured, so no thread starts with what the firmware left in XMM; fork carries
+the parent's registers and execve starts the new image clean.
+
+The asynchronous signal frame carries the same area, and sigreturn makes what
+comes back from user memory safe before the restore sees it: a reserved MXCSR
+bit, a component XCR0 does not enable, a compacted-format bit or a reserved
+header byte would each be a #GP in ring 0. The old frame's FXRSTOR already was
+one for MXCSR, on hardware; QEMU's TCG loads the bits without complaint, which
+is why `archprobe` checks the value that comes back rather than whether the
+machine stayed up. A variant kernel that switches with FXSAVE on an AVX CPU
+fails both `fpu-switch` (**256 bytes lost: the sixteen upper halves**) and
+archprobe's ymm check.
+
 ## Four processors, one runqueue
 
 A processor cannot switch **away** from a thread that does not exist, so it
@@ -1820,9 +1893,10 @@ Next on the roadmap: **replacing an existing name** with a rename, which
 POSIX requires and this refuses out loud; a **torn-write stand**, which
 would make the checkpoint's promise that an interruption anywhere leaves the
 old transaction a measurement rather than a claim; and the SMP work these
-rungs make possible -- narrowing a shootdown to the processors that actually
-have the pmap, a runqueue per CPU with work stealing, and an output ring so
-the console stops holding interrupts off for a line.
+rungs make possible -- a runqueue per CPU with work stealing, and an output
+ring so the console stops holding interrupts off for a line.  (Narrowing a
+shootdown to the processors that have the pmap is done: "...and only to the
+processors that have the pmap", above.)
 
 Reading the tree stopped being O(volume) per question along the way.  The
 same boot that read **54434 records over 6381 nodes** to answer its 1718
