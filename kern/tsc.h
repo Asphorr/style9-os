@@ -10,6 +10,8 @@
 
 #include <stdint.h>
 
+#include "cpufunc.h"
+
 /*
  * Time Stamp Counter: a free-running 64-bit cycle counter, cheap to read
  * (rdtsc) but of implementation-defined frequency.  tsc_calibrate measures
@@ -36,10 +38,8 @@ uint64_t	tsc_from_us(uint64_t us);
 static inline uint64_t
 tsc_read(void)
 {
-	uint32_t	lo, hi;
 
-	__asm__ __volatile__ ("rdtsc" : "=a"(lo), "=d"(hi));
-	return (((uint64_t)hi << 32) | lo);
+	return (rdtsc());
 }
 
 #endif /* !_SYS_TSC_H_ */

@@ -24,6 +24,7 @@
 #include "clock.h"
 #include "cpu.h"
 #include "cpufeature.h"
+#include "cpufunc.h"
 #include "kprintf.h"
 #include "panic.h"
 #include "random.h"
@@ -377,15 +378,6 @@ random_add(const void *buf, size_t n)
 }
 
 /* ---- boot ---------------------------------------------------------------- */
-
-static bool
-rdrand64(uint64_t *v)
-{
-	unsigned char	ok;
-
-	__asm__ __volatile__ ("rdrand %0; setc %1" : "=r" (*v), "=qm" (ok));
-	return (ok != 0);
-}
 
 /*
  * The published vectors: BLAKE2s-256 of "abc" (RFC 7693 appendix B), keyed

@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cpufunc.h"
+#include "intr.h"
 #include "kprintf.h"
 #include "ksym.h"
 #include "panic.h"
@@ -47,8 +49,6 @@ static unsigned int	 witness_reg_lock;
 
 static int		 class_find(const char *name, unsigned int n);
 static int		 class_of(const char *name);
-static uint64_t		 irq_disable_save(void);
-static void		 irq_restore(uint64_t flags);
 static void		 witness_panic_cycle(const char *new_name,
 			    uintptr_t new_ra, const char *held_name,
 			    uintptr_t held_ra)
@@ -59,9 +59,9 @@ witness_acquired(struct spinlock *sl, uintptr_t ra)
 {
 	struct thread	*me;
 	const char	*new_name;
-	uint64_t	 flags;
 	int		 new_class;
 	uint8_t		 i;
+	bool		 was_on;
 
 	me = current_thread;
 	if (me == NULL)
@@ -69,12 +69,12 @@ witness_acquired(struct spinlock *sl, uintptr_t ra)
 
 	new_name = sl->sl_name != NULL ? sl->sl_name : "(anon)";
 
-	flags = irq_disable_save();
+	was_on = intr_save_disable();
 
 	new_class = class_of(new_name);
 	if (new_class < 0) {
 		/* Out of class slots; degrade silently. */
-		irq_restore(flags);
+		intr_restore(was_on);
 		return;
 	}
 
@@ -91,7 +91,7 @@ witness_acquired(struct spinlock *sl, uintptr_t ra)
 		/* The reverse edge (new -> held) already seen: a cycle. */
 		if (__atomic_load_n(&witness_edges[new_class][held_class],
 		    __ATOMIC_RELAXED) != 0) {
-			irq_restore(flags);
+			intr_restore(was_on);
 			witness_panic_cycle(new_name, ra,
 			    held_name, me->th_held[i].wh_ra);
 		}
@@ -108,7 +108,7 @@ witness_acquired(struct spinlock *sl, uintptr_t ra)
 	}
 	/* Silently truncate if held-stack is full -- diagnostic, non-fatal. */
 
-	irq_restore(flags);
+	intr_restore(was_on);
 }
 
 void
@@ -116,8 +116,8 @@ witness_released(struct spinlock *sl)
 {
 	struct thread	*me;
 	const char	*name;
-	uint64_t	 flags;
 	int		 i;
+	bool		 was_on;
 
 	me = current_thread;
 	if (me == NULL)
@@ -125,17 +125,17 @@ witness_released(struct spinlock *sl)
 
 	name = sl->sl_name != NULL ? sl->sl_name : "(anon)";
 
-	flags = irq_disable_save();
+	was_on = intr_save_disable();
 
 	if (me->th_held_count == 0) {
-		irq_restore(flags);
+		intr_restore(was_on);
 		return;
 	}
 
 	/* LIFO release is the common case; out of order is legal too. */
 	if (me->th_held[me->th_held_count - 1].wh_name == name) {
 		me->th_held_count--;
-		irq_restore(flags);
+		intr_restore(was_on);
 		return;
 	}
 
@@ -149,7 +149,7 @@ witness_released(struct spinlock *sl)
 		}
 	}
 
-	irq_restore(flags);
+	intr_restore(was_on);
 }
 
 void
@@ -208,7 +208,7 @@ class_of(const char *name)
 
 	while (__atomic_exchange_n(&witness_reg_lock, 1u,
 	    __ATOMIC_ACQUIRE) != 0)
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 	n  = witness_nclasses;
 	id = class_find(name, n);
 	if (id < 0 && n < WITNESS_MAX_CLASSES) {
@@ -219,29 +219,6 @@ class_of(const char *name)
 	}
 	__atomic_store_n(&witness_reg_lock, 0u, __ATOMIC_RELEASE);
 	return (id);
-}
-
-static uint64_t
-irq_disable_save(void)
-{
-	uint64_t	flags;
-
-	__asm__ __volatile__ (
-	    "pushfq\n\t"
-	    "popq %0\n\t"
-	    "cli"
-	    : "=r"(flags)
-	    :
-	    : "memory");
-	return (flags);
-}
-
-static void
-irq_restore(uint64_t flags)
-{
-
-	if (flags & 0x200u)
-		__asm__ __volatile__ ("sti" : : : "memory");
 }
 
 static void

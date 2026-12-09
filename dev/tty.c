@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "cpu.h"
+#include "cpufunc.h"
 #include "dbgcon.h"
 #include "intr.h"
 #include "io.h"
@@ -319,7 +320,7 @@ cons_enter(void)
 			 * is waiting for us.
 			 */
 			pmap_tlb_poll();
-			__asm__ __volatile__ ("pause");
+			cpu_spinwait();
 			vacant = CONS_NOBODY;
 		} while (!__atomic_compare_exchange_n(&cons_owner, &vacant, me,
 		    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED));

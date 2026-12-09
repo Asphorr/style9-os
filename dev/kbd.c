@@ -8,6 +8,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cpufunc.h"
 #include "intr.h"
 #include "io.h"
 #include "kbd.h"
@@ -251,7 +252,7 @@ kbd_poll_getc_block(void)
 		c = kbd_poll_getc();
 		if (c >= 0)
 			return (c);
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 	}
 }
 

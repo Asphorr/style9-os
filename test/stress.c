@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "clock.h"
+#include "cpufunc.h"
 #include "kmem.h"
 #include "kprintf.h"
 #include "mutex.h"
@@ -449,7 +450,7 @@ stress_timer(unsigned int seconds)
 	/* Wait for a tick boundary. */
 	start_ticks = pit_ticks();
 	while (pit_ticks() == start_ticks)
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 
 	start_ticks = pit_ticks();
 	start_tsc   = tsc_read();

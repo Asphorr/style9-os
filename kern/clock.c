@@ -9,6 +9,7 @@
 #include <stdint.h>
 
 #include "clock.h"
+#include "cpufunc.h"
 #include "kprintf.h"
 #include "pit.h"
 #include "rtc.h"
@@ -135,5 +136,5 @@ clock_busy_sleep_ms(uint64_t ms)
 	target_ticks = (ms * pit_hz() + 999ULL) / 1000ULL;	/* ceil */
 
 	while (pit_ticks() - start < target_ticks)
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 }

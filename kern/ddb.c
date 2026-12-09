@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cpufunc.h"
 #include "ddb.h"
 #include "kbd.h"
 #include "kmem.h"
@@ -143,8 +144,7 @@ ddb_dispatch(const char *line, uint64_t entry_rbp, const struct trapframe *tf)
 	if (line[0] == 'q') {
 		tty_set_attr(TTY_ATTR(TTY_YELLOW, TTY_BLACK));
 		tty_puts("ddb: halt.\n");
-		for (;;)
-			__asm__ __volatile__ ("cli; hlt");
+		cpu_halt();
 	}
 
 	tty_set_attr(TTY_ATTR(TTY_LIGHT_RED, TTY_BLACK));

@@ -11,6 +11,7 @@
 
 #include "clock.h"
 #include "cpu.h"
+#include "cpufunc.h"
 #include "fpu.h"
 #include "gdt.h"
 #include "kmem.h"
@@ -1196,7 +1197,7 @@ idle_loop(void *arg)
 		}
 		spin_unlock(&sched_lock);
 
-		__asm__ __volatile__ ("sti; hlt; cli");
+		cpu_wait_interrupt();
 	}
 }
 
@@ -1227,7 +1228,7 @@ smp_probe(void *arg)
 	t0 = tsc_read();
 	while (tsc_to_us(tsc_read() - t0) < SMP_TEST_US) {
 		__atomic_fetch_or(&smp_seen, 1u << cpu_id(), __ATOMIC_RELAXED);
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 	}
 	__atomic_fetch_add(&smp_done, 1, __ATOMIC_RELAXED);
 }

@@ -10,6 +10,7 @@
 #include <stdint.h>
 
 #include "cpu.h"
+#include "cpufunc.h"
 #include "intr.h"
 #include "kprintf.h"
 #include "ksym.h"
@@ -143,7 +144,7 @@ spin_lock(struct spinlock *sl)
 	spins = 0;
 	while (__atomic_exchange_n(&sl->sl_state, 1u, __ATOMIC_ACQUIRE) != 0) {
 		pmap_tlb_poll();
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 		if (++spins == SPIN_WATCHDOG_SPINS)
 			spin_watchdog(sl, ra);
 	}

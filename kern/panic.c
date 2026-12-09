@@ -10,7 +10,9 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "cpufunc.h"
 #include "ddb.h"
+#include "intr.h"
 #include "kprintf.h"
 #include "ksym.h"
 #include "panic.h"
@@ -49,7 +51,7 @@ panic(const char *fmt, ...)
 	void		*caller;
 
 	/* No interrupt may touch the console or preempt the autopsy. */
-	__asm__ __volatile__ ("cli");
+	intr_disable();
 
 	if (panic_in_progress) {
 		/* Recursive panic; we cannot trust kprintf any more. */
@@ -78,7 +80,7 @@ panic(const char *fmt, ...)
 	ksym_print((uint64_t)(uintptr_t)caller);
 	kprintf("\n");
 
-	__asm__ __volatile__ ("movq %%rbp, %0" : "=r"(rbp));
+	rbp = (uintptr_t)__builtin_frame_address(0);
 	backtrace_print(rbp, 16);
 
 	ddb_enter((uint64_t)rbp, NULL);
@@ -136,6 +138,5 @@ panic_halt(void)
 	tty_set_attr(TTY_ATTR(TTY_YELLOW, TTY_BLACK));
 	tty_puts("system halted.\n");
 
-	for (;;)
-		__asm__ __volatile__ ("cli; hlt");
+	cpu_halt();
 }

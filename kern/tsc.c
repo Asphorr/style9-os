@@ -7,6 +7,7 @@
 
 #include <stdint.h>
 
+#include "cpufunc.h"
 #include "kprintf.h"
 #include "panic.h"
 #include "pit.h"
@@ -42,13 +43,13 @@ tsc_calibrate(void)
 	/* Wait for a tick boundary so the first sample is clean. */
 	p0 = pit_ticks();
 	while (pit_ticks() == p0)
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 
 	p0 = pit_ticks();
 	t0 = tsc_read();
 
 	while (pit_ticks() - p0 < samples)
-		__asm__ __volatile__ ("pause");
+		cpu_spinwait();
 
 	p1 = pit_ticks();
 	t1 = tsc_read();

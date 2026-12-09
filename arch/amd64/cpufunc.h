@@ -8,6 +8,7 @@
 #ifndef _MACHINE_CPUFUNC_H_
 #define	_MACHINE_CPUFUNC_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 
 /*
@@ -175,6 +176,47 @@ cpu_wait_interrupt(void)
 {
 
 	__asm __volatile("sti; hlt; cli" : : : "memory");
+}
+
+/*
+ * Stop this CPU for good.  A loop: an NMI wakes a halted CPU even with
+ * interrupts off.
+ */
+static inline void	cpu_halt(void) __attribute__((noreturn));
+
+static inline void
+cpu_halt(void)
+{
+
+	for (;;)
+		__asm __volatile("cli; hlt");
+}
+
+/*
+ * The time-stamp counter.  Not serialising: the read may be executed ahead
+ * of instructions that precede it.
+ */
+static inline uint64_t
+rdtsc(void)
+{
+	uint32_t	hi;
+	uint32_t	lo;
+
+	__asm __volatile("rdtsc" : "=a" (lo), "=d" (hi));
+	return (((uint64_t)hi << 32) | lo);
+}
+
+/*
+ * A word from the CPU's random number generator; false when it had none
+ * ready, which it is allowed to.  #UD unless CPUID offers RDRAND.
+ */
+static inline bool
+rdrand64(uint64_t *v)
+{
+	unsigned char	ok;
+
+	__asm __volatile("rdrand %0; setc %1" : "=r" (*v), "=qm" (ok));
+	return (ok != 0);
 }
 
 #endif /* !_MACHINE_CPUFUNC_H_ */
