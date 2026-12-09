@@ -193,7 +193,7 @@ curcpu(void)
 {
 	struct cpu	*cp;
 
-	__asm__ __volatile__ ("movq %%gs:%c1, %0"
+	__asm __volatile("movq %%gs:%c1, %0"
 	    : "=r" (cp)
 	    : "i" (CPU_SELF));
 	return (cp);

@@ -19,7 +19,7 @@ static inline void
 outb(uint16_t port, uint8_t val)
 {
 
-	__asm__ __volatile__ ("outb %0, %1"
+	__asm __volatile("outb %0, %1"
 	    :
 	    : "a"(val), "Nd"(port));
 }
@@ -29,7 +29,7 @@ inb(uint16_t port)
 {
 	uint8_t	val;
 
-	__asm__ __volatile__ ("inb %1, %0"
+	__asm __volatile("inb %1, %0"
 	    : "=a"(val)
 	    : "Nd"(port));
 	return (val);
@@ -52,7 +52,7 @@ static inline void
 outw(uint16_t port, uint16_t val)
 {
 
-	__asm__ __volatile__ ("outw %0, %1"
+	__asm __volatile("outw %0, %1"
 	    :
 	    : "a"(val), "Nd"(port));
 }
@@ -62,7 +62,7 @@ inw(uint16_t port)
 {
 	uint16_t	val;
 
-	__asm__ __volatile__ ("inw %1, %0"
+	__asm __volatile("inw %1, %0"
 	    : "=a"(val)
 	    : "Nd"(port));
 	return (val);
@@ -73,7 +73,7 @@ static inline void
 outl(uint16_t port, uint32_t val)
 {
 
-	__asm__ __volatile__ ("outl %0, %1"
+	__asm __volatile("outl %0, %1"
 	    :
 	    : "a"(val), "Nd"(port));
 }
@@ -83,7 +83,7 @@ inl(uint16_t port)
 {
 	uint32_t	val;
 
-	__asm__ __volatile__ ("inl %1, %0"
+	__asm __volatile("inl %1, %0"
 	    : "=a"(val)
 	    : "Nd"(port));
 	return (val);
@@ -93,7 +93,7 @@ static inline void
 insw(uint16_t port, void *buf, uint32_t count)
 {
 
-	__asm__ __volatile__ ("rep insw"
+	__asm __volatile("rep insw"
 	    : "+D"(buf), "+c"(count)
 	    : "d"(port)
 	    : "memory");
@@ -103,7 +103,7 @@ static inline void
 outsw(uint16_t port, const void *buf, uint32_t count)
 {
 
-	__asm__ __volatile__ ("rep outsw"
+	__asm __volatile("rep outsw"
 	    : "+S"(buf), "+c"(count)
 	    : "d"(port));
 }

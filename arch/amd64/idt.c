@@ -94,5 +94,5 @@ idt_load(void)
 	 * before anything that could fault: an exception with no IDT is a
 	 * silent triple fault and reset.
 	 */
-	__asm__ __volatile__ ("lidt %0" : : "m"(idtr));
+	__asm __volatile("lidt %0" : : "m"(idtr));
 }

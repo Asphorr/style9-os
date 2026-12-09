@@ -152,7 +152,7 @@ gdt_init_cpu(void)
 	 * CPU's per-CPU block at physical zero.  The GS base is set by
 	 * cpu_bsp_init or ap_entry.
 	 */
-	__asm__ __volatile__ (
+	__asm __volatile(
 	    "lgdt %0			\n"
 	    "movw $0x10, %%ax		\n"
 	    "movw %%ax, %%ds		\n"

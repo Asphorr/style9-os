@@ -701,7 +701,7 @@ usermode_enter(uint64_t user_rip, uint64_t user_rsp)
 		trap_refuse_return(user_rip, "IRETQ to ring 3 at rip");
 	sched_cpu_to_user();
 	pcb_user_enter();
-	__asm__ __volatile__ (
+	__asm __volatile(
 	    "pushq $0x23		\n"	/* SS               */
 	    "pushq %0			\n"	/* RSP              */
 	    "pushq $0x202		\n"	/* RFLAGS           */
@@ -733,7 +733,7 @@ usermode_enter_forked(uint64_t user_rip, uint64_t user_rsp)
 		trap_refuse_return(user_rip, "IRETQ to ring 3 at rip");
 	sched_cpu_to_user();
 	pcb_user_enter();
-	__asm__ __volatile__ (
+	__asm __volatile(
 	    "pushq $0x23		\n"	/* SS               */
 	    "pushq %0			\n"	/* RSP              */
 	    "pushq $0x202		\n"	/* RFLAGS           */
